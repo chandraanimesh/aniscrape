@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { 
+      width: 320px; 
+      padding: 14px; 
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; 
+      background: #0f172a; 
+      margin: 0;
+      color: #f8fafc;
+    }
+    .header { text-align: center; margin-bottom: 12px; }
+    .header h3 { margin: 0; font-size: 16px; font-weight: 700; color: #38bdf8; letter-spacing: 0.3px; }
+    .header p { margin: 3px 0 0 0; font-size: 11px; color: #94a3b8; }
+    .badge {
+      display: inline-block;
+      margin-top: 5px;
+      padding: 2px 8px;
+      background: #0369a1;
+      color: #e0f2fe;
+      border-radius: 12px;
+      font-size: 10px;
+      font-weight: 600;
+    }
+    .button-group { display: flex; flex-direction: column; gap: 7px; margin-top: 10px; }
+    button { 
+      width: 100%; 
+      padding: 9px 12px; 
+      cursor: pointer; 
+      color: white; 
+      border: 1px solid rgba(255, 255, 255, 0.1); 
+      border-radius: 7px; 
+      font-weight: 600; 
+      font-size: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      gap: 9px;
+      transition: all 0.15s ease-in-out;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+    }
+    button:hover { filter: brightness(1.15); transform: translateY(-1px); }
+    button:active { transform: translateY(0); }
+    
+    .btn-universal { background: linear-gradient(135deg, #2563eb, #1d4ed8); }
+    .btn-google { background: linear-gradient(135deg, #4285f4, #1a73e8); }
+    .btn-dock { background: linear-gradient(135deg, #059669, #047857); }
+    .btn-mmt { background: linear-gradient(135deg, #ea580c, #c2410c); }
+    .btn-jobs { background: linear-gradient(135deg, #7c3aed, #6d28d9); }
+    .btn-clip { background: linear-gradient(135deg, #0284c7, #0369a1); }
+    .btn-links { background: #334155; }
+    
+    .status-box {
+      margin-top: 10px;
+      padding: 7px 10px;
+      border-radius: 6px;
+      background: #1e293b;
+      font-size: 11px;
+      color: #38bdf8;
+      text-align: center;
+      display: none;
+      border: 1px solid #334155;
+    }
+    .hint { 
+      font-size: 10px; 
+      color: #64748b; 
+      text-align: center; 
+      margin-top: 10px; 
+      line-height: 1.35;
+    }
+    .hint strong { color: #cbd5e1; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h3>⚡ Universal Scraper Pro v2.1</h3>
+    <span class="badge">🌐 Universal Web & App Engine</span>
+    <p>Zero-Crash Floating Dock + Deep Domain Parsers</p>
+  </div>
+
+  <div class="button-group">
+    <!-- Google Live Search & RAG Sync -->
+    <button id="googleRagScrape" class="btn-google">
+      <span>🔎</span> Google Search & Sync to RAG
+    </button>
+
+    <!-- Universal Smart Scraper -->
+    <button id="universalAutoScrape" class="btn-universal">
+      <span>🚀</span> 1-Click Smart Scrape (Auto-Detect)
+    </button>
+
+    <!-- Floating Dock for MMT / Heavy SPAs -->
+    <button id="launchFloatingDock" class="btn-dock">
+      <span>🖥️</span> Open Floating On-Screen Dock
+    </button>
+
+    <!-- Deep MakeMyTrip Hotel Extractor -->
+    <button id="mmtHotelScrape" class="btn-mmt">
+      <span>🏨</span> MakeMyTrip / Hotel Pro (22 Fields)
+    </button>
+
+    <!-- Job Portal Extractor -->
+    <button id="jobScrape" class="btn-jobs">
+      <span>💼</span> Job Portals (Naukri, Unstop, etc.)
+    </button>
+
+    <!-- Smart Clipboard Parser -->
+    <button id="clipboardScrape" class="btn-clip">
+      <span>📋</span> Smart Copied Text (Ctrl+C Fallback)
+    </button>
+
+    <!-- Raw URLs / Links -->
+    <button id="domScrape" class="btn-links">
+      <span>🔗</span> Extract All Page Links & URLs
+    </button>
+  </div>
+
+  <div id="statusBox" class="status-box"></div>
+
+  <div class="hint">
+    <strong>Tip for MakeMyTrip / SPAs:</strong> Use <em>"Open Floating On-Screen Dock"</em> to control scraping directly inside the webpage without popup closing!
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Universal Data Scraper Pro",
+  "version": "2.1",
+  "description": "Universal AI DOM Scraper & Deep Domain Extractor for all websites (MakeMyTrip, Amazon, Naukri, etc.)",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "downloads",
+    "clipboardRead"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  }
+}

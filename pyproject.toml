@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aniscrape"
+version = "2.7.4"
+description = "Industrial-grade Zero-API live web crawler, deep content extractor & RAG scheduler"
+readme = "README.md"
+requires-python = ">=3.9"
+authors = [
+  { name = "Universal Scraper Pro" }
+]
+dependencies = []
+
+[project.optional-dependencies]
+pdf = ["pypdf>=4.0"]
+dns = ["dnspython>=2.6"]
+browser = ["playwright>=1.45"]
+all = ["pypdf>=4.0", "dnspython>=2.6", "playwright>=1.45"]
+
+[tool.setuptools]
+py-modules = ["cli", "deep_extractor", "search_engine", "job_manager", "ingest_to_rag", "crawler", "unified_retriever", "agentic_site", "network_security"]
+packages = ["aniscrape"]
+
+[project.scripts]
+aniscrape = "cli:main"

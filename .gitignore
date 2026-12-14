@@ -1,0 +1,36 @@
+# Python environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build & packaging artifacts
+build/
+dist/
+*.egg-info/
+
+# Native build artifacts & binaries
+native/aniscrape_rust/target/
+native/aniscrape_go/*.exe
+
+# Secrets
+.env
+.env.*
+
+# Local checkpoints, scraped outputs & temporary artifacts
+.checkpoints/
+agent_packs/
+daily_briefings/
+crawled_dataset.*
+crawl_jobs.json
+news_history_ledger.json
+news_history_ledger.json.orig
+task*_results.json
+*.orig

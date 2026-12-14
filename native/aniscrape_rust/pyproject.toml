@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "aniscrape_native"
+version = "0.2.0"
+description = "Optional Rust native acceleration extension for aniscrape"
+requires-python = ">=3.9"
+
+[tool.maturin]
+module-name = "aniscrape_native"
+features = ["pyo3/extension-module"]
