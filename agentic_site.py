@@ -4154,8 +4154,11 @@ def create_agent_server(
                 except Exception as exc:
                     logger.warning("Skipping corrupt pack %s: %s", child, exc)
 
+    from aniscrape.onboarding import OnboardingStore
+
     store = GuestSessionStore(pack_dir=pack_dir)
     job_store = _ScanJobStore()
+    onboarding_store = OnboardingStore(previews_dir=(root_dir / "_previews") if root_dir else None)
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -4190,6 +4193,20 @@ def create_agent_server(
 
         def _send_text(self, status: int, text: str, ctype: str = "text/plain; charset=utf-8") -> None:
             self._send_bytes(status, text.encode("utf-8"), ctype)
+
+        def _send_sse(self, byte_iter: Any) -> None:
+            self.close_connection = True
+            try:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for chunk in byte_iter:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+                logger.debug("SSE client closed connection")
 
         def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
             try:
@@ -4378,6 +4395,28 @@ def create_agent_server(
                 after = (qs.get("after") or [None])[0]
                 status, data = store.poll_messages(token, after=after)
                 self._send_json(status, data)
+            elif path.startswith("/api/v1/onboarding/"):
+                ev_match = re.fullmatch(r"/api/v1/onboarding/([^/]+)/events", path)
+                if ev_match:
+                    after_raw = (qs.get("after") or ["0"])[0]
+                    try:
+                        after_seq = int(after_raw)
+                    except ValueError:
+                        after_seq = 0
+                    status, stream, err_data = onboarding_store.iter_sse_events(
+                        ev_match.group(1), after_seq=after_seq
+                    )
+                    if stream is None:
+                        self._send_json(status, err_data or {"error": "Not found"})
+                        return
+                    self._send_sse(stream)
+                    return
+                snap_match = re.fullmatch(r"/api/v1/onboarding/([^/]+)", path)
+                if snap_match:
+                    status, data = onboarding_store.get_snapshot(snap_match.group(1), base_url=base_url)
+                    self._send_json(status, data)
+                    return
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             elif path == "/embed/widget.js":
                 self._send_text(HTTPStatus.OK, render_embed_widget_js(), "application/javascript; charset=utf-8")
             else:
@@ -4496,8 +4535,53 @@ def create_agent_server(
                     return
                 status, data = store.run_action(token, body, entry[0], pack_dir=entry[2])
                 self._send_json(status, data)
+            elif path == "/api/v1/onboarding/start":
+                raw_url = str(body.get("url") or body.get("website") or "").strip()
+                req_handle = body.get("handle")
+                try:
+                    pages_limit = int(body.get("max_pages", 12))
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "max_pages must be an integer"})
+                    return
+                status, data = onboarding_store.start_preview(
+                    raw_url,
+                    requested_handle=str(req_handle) if req_handle is not None else None,
+                    max_pages=pages_limit,
+                    allow_private=allow_private,
+                    base_url=base_url,
+                    sync_wait=bool(body.get("sync_wait", False)),
+                )
+                self._send_json(status, data)
+            elif path.startswith("/api/v1/onboarding/"):
+                onb_match = re.fullmatch(r"/api/v1/onboarding/([^/]+)/(progress|materials|claim)", path)
+                if not onb_match:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                    return
+                tok, op = onb_match.group(1), onb_match.group(2)
+                if op == "progress":
+                    status, data = onboarding_store.save_progress(tok, body, base_url=base_url)
+                elif op == "materials":
+                    status, data = onboarding_store.submit_materials(tok, body, base_url=base_url)
+                else:
+                    status, data = onboarding_store.claim_preview(
+                        tok, body, packs_root=root_dir, registry=registry, base_url=base_url
+                    )
+                self._send_json(status, data)
             else:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+
+        def do_PATCH(self) -> None:
+            path = urllib.parse.urlparse(self.path).path.rstrip("/")
+            body, err = self._read_json_body()
+            if err or body is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": err or "Bad request"})
+                return
+            prog_match = re.fullmatch(r"/api/v1/onboarding/([^/]+)/progress", path)
+            if not prog_match:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
+                return
+            status, data = onboarding_store.save_progress(prog_match.group(1), body, base_url=base_url)
+            self._send_json(status, data)
 
     return ThreadingHTTPServer((host, port), Handler)
 

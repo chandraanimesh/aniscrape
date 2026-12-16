@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from network_security import (
+    BudgetExhaustedError,
     CrawlCancelledError,
     CrawlTimeoutError,
     NetworkPolicy,
@@ -137,13 +138,16 @@ class PlaywrightBrowserRenderer:
         eff_policy = policy or NetworkPolicy(connect_timeout=timeout, read_timeout=timeout)
         eff_policy.check_cancelled_or_expired()
         validate_url_and_resolve(url, policy=eff_policy, resolve_dns=True)
+        # Reserve navigation-level physical request allowance before opening Chromium context.
+        eff_policy.reserve_request(1)
 
         def _render_in_worker() -> RenderedPageResult:
             browser = self._ensure_browser()
             timeout_ms = int(eff_policy.effective_timeout(timeout) * 1000)
             api_responses: List[Dict[str, Any]] = []
-            warnings: List[str] = []
+            warnings: List[str] = ["browser_subresources_unmetered_ssrf_only"]
             ctx = browser.new_context(accept_downloads=False, user_agent=eff_policy.user_agent)
+            nav_settled = False
 
             try:
                 page = ctx.new_page()
@@ -181,7 +185,15 @@ class PlaywrightBrowserRenderer:
                         pass
 
                 page.on("response", _on_response)
-                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                    eff_policy.settle_request(1, outcome="actual")
+                    nav_settled = True
+                except Exception:
+                    if not nav_settled:
+                        eff_policy.settle_request(1, outcome="uncertain")
+                        nav_settled = True
+                    raise
                 try:
                     page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 3000))
                 except Exception:
@@ -209,8 +221,21 @@ class PlaywrightBrowserRenderer:
                         btn = page.query_selector(next_button_selector)
                         if not btn or not btn.is_visible():
                             break
-                        btn.click()
-                        page.wait_for_timeout(max(200, int(scroll_pause_ms)))
+                        try:
+                            eff_policy.reserve_request(1)
+                        except BudgetExhaustedError:
+                            warnings.append("browser_pagination_budget_exhausted")
+                            break
+                        hop_settled = False
+                        try:
+                            btn.click()
+                            page.wait_for_timeout(max(200, int(scroll_pause_ms)))
+                            eff_policy.settle_request(1, outcome="actual")
+                            hop_settled = True
+                        except Exception:
+                            if not hop_settled:
+                                eff_policy.settle_request(1, outcome="uncertain")
+                            raise
                         html_parts.append(page.content())
                         paginated += 1
 
@@ -234,6 +259,10 @@ class PlaywrightBrowserRenderer:
                     paginated_pages=paginated,
                     warnings=warnings,
                 )
+            except Exception:
+                if not nav_settled:
+                    eff_policy.settle_request(1, outcome="release")
+                raise
             finally:
                 try:
                     ctx.close()

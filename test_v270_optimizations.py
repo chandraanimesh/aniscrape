@@ -69,8 +69,8 @@ class _KeepAliveChunkedHandler(BaseHTTPRequestHandler):
 
 class V270OptimizationsTests(unittest.TestCase):
     def test_version_contract(self):
-        self.assertEqual(aniscrape.__version__, "2.7.4")
-        self.assertEqual(CONTRACT_VERSION, "2.7.4")
+        self.assertEqual(aniscrape.__version__, "2.7.6")
+        self.assertEqual(CONTRACT_VERSION, "2.7.6")
 
     def test_async_content_length_chunked_pooling_and_cancellation(self):
         class QuietServer(ThreadingHTTPServer):

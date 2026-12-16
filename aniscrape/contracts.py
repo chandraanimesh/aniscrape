@@ -8,7 +8,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 
-CONTRACT_VERSION = "2.7.4"
+CONTRACT_VERSION = "2.7.6"
 
 
 def utc_now_iso() -> str:

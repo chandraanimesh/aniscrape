@@ -26,10 +26,10 @@ from aniscrape.extraction_backend import get_extraction_backend
 
 class V271DiscoveryTests(unittest.TestCase):
     def test_1_version_contract_and_zero_mandatory_dependencies(self):
-        self.assertEqual(aniscrape.__version__, "2.7.4")
-        self.assertEqual(CONTRACT_VERSION, "2.7.4")
+        self.assertEqual(aniscrape.__version__, "2.7.6")
+        self.assertEqual(CONTRACT_VERSION, "2.7.6")
         pyproj = (Path(__file__).resolve().parent / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "2.7.4"', pyproj)
+        self.assertIn('version = "2.7.6"', pyproj)
         self.assertIn("dependencies = []", pyproj)
         backend = get_extraction_backend("auto")
         self.assertTrue(hasattr(backend, "extract_page"))

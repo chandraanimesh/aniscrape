@@ -19,7 +19,15 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional
 
-from network_security import CrawlCancelledError, CrawlTimeoutError, NetworkPolicy, fetch_url_bytes, is_safe_url, normalize_url
+from network_security import (
+    BudgetExhaustedError,
+    CrawlCancelledError,
+    CrawlTimeoutError,
+    NetworkPolicy,
+    fetch_url_bytes,
+    is_safe_url,
+    normalize_url,
+)
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -123,6 +131,34 @@ def _is_provider_available(provider: str) -> bool:
         return time.monotonic() >= float(st.get("cooldown_until", 0.0))
 
 
+_TECH_QUERY_RE = re.compile(
+    r"\b(ai|saas|software|cloud|api|app|dev|devops|developer|crm|erp|ml|llm|startup|startups|cyber|security|database|data|analytics|fintech|tech|code|open\s*source)\b",
+    re.I,
+)
+_US_MARKET_RE = re.compile(
+    r"\b(usa|united\s+states|u\.s\.|austin|texas|california|new\s+york|nyc|seattle|boston|chicago|san\s+francisco|silicon\s+valley|delaware)\b",
+    re.I,
+)
+
+
+def _is_tech_or_startup_query(query: str) -> bool:
+    return bool(_TECH_QUERY_RE.search(query or ""))
+
+
+def _uses_us_market(query: str) -> bool:
+    return bool(_US_MARKET_RE.search(query or ""))
+
+
+def _strip_search_modifiers(query: str) -> str:
+    cleaned = re.sub(
+        r"\b(official\s+website|official|website|companies|company|manufacturers|exporters|suppliers|directory)\b",
+        " ",
+        query or "",
+        flags=re.I,
+    )
+    return " ".join(cleaned.split()).strip() or (query or "").strip()
+
+
 def _record_provider_health(
     provider: str,
     *,
@@ -130,6 +166,7 @@ def _record_provider_health(
     latency_ms: float,
     result_count: int = 0,
     error: Optional[str] = None,
+    degraded: bool = False,
 ) -> None:
     now = time.monotonic()
     with _PROVIDER_HEALTH_LOCK:
@@ -139,7 +176,9 @@ def _record_provider_health(
                 "success_count": 0,
                 "failure_count": 0,
                 "empty_count": 0,
+                "degraded_count": 0,
                 "consecutive_failures": 0,
+                "consecutive_degraded": 0,
                 "total_latency_ms": 0.0,
                 "calls": 0,
                 "last_error": None,
@@ -148,18 +187,27 @@ def _record_provider_health(
         )
         st["calls"] += 1
         st["total_latency_ms"] += max(0.0, float(latency_ms))
-        if ok:
+        if ok and not degraded:
             st["success_count"] += 1
             st["consecutive_failures"] = 0
+            st["consecutive_degraded"] = 0
             st["cooldown_until"] = 0.0
             if result_count == 0:
                 st["empty_count"] += 1
+        elif ok and degraded:
+            st["success_count"] += 1
+            st["degraded_count"] = st.get("degraded_count", 0) + 1
+            st["consecutive_degraded"] = st.get("consecutive_degraded", 0) + 1
+            st["last_error"] = (error or "degraded_irrelevant_serp")[:160]
+            if st["consecutive_degraded"] >= 2:
+                st["cooldown_until"] = now + 60.0
         else:
             st["failure_count"] += 1
             st["consecutive_failures"] += 1
             st["last_error"] = (error or "unknown_error")[:160]
-            if st["consecutive_failures"] >= 3 or (error and ("429" in error or "403" in error)):
-                st["cooldown_until"] = now + 45.0
+            err_low = str(error or "").lower()
+            if st["consecutive_failures"] >= 3 or any(m in err_low for m in ("429", "403", "bot_challenge")):
+                st["cooldown_until"] = now + (120.0 if "bot_challenge" in err_low else 45.0)
 
 
 def _search_fetch_text(url: str, headers: Dict[str, str], policy: Optional[NetworkPolicy] = None) -> str:
@@ -220,7 +268,15 @@ def get_search_provider_status() -> Dict[str, Any]:
     return base
 
 
-def _run_provider(provider_name: str, fn) -> List[Dict[str, str]]:
+def _run_provider(
+    provider_name: str,
+    fn,
+    *,
+    policy: Optional[NetworkPolicy] = None,
+    paid: bool = False,
+) -> List[Dict[str, str]]:
+    if policy is not None:
+        policy.check_cancelled_or_expired()
     if not _is_provider_available(provider_name):
         return []
     t0 = time.perf_counter()
@@ -232,8 +288,10 @@ def _run_provider(provider_name: str, fn) -> List[Dict[str, str]]:
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             result_count=len(items),
         )
+        if policy is not None:
+            policy.record_provider_call(provider_name, ok=True, paid=paid, result_count=len(items))
         return items
-    except (CrawlCancelledError, CrawlTimeoutError):
+    except (CrawlCancelledError, CrawlTimeoutError, BudgetExhaustedError):
         raise
     except Exception as exc:
         _record_provider_health(
@@ -242,7 +300,34 @@ def _run_provider(provider_name: str, fn) -> List[Dict[str, str]]:
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             error=f"{type(exc).__name__}: {exc}",
         )
+        if policy is not None:
+            policy.record_provider_call(
+                provider_name, ok=False, paid=paid, error=f"{type(exc).__name__}: {exc}"
+            )
         return []
+
+
+def _prepare_search_policy(
+    policy: Optional[NetworkPolicy] = None,
+    *,
+    budget: Optional[Any] = None,
+    max_requests: Optional[int] = None,
+) -> NetworkPolicy:
+    if policy is not None:
+        if budget is None and max_requests is None:
+            return policy
+        return policy.child(
+            request_budget=budget if budget is not None else policy.request_budget,
+            max_requests=max_requests if max_requests is not None else policy.max_requests,
+        )
+    return NetworkPolicy(
+        connect_timeout=8.0,
+        read_timeout=10.0,
+        max_retries=1,
+        respect_robots=False,
+        max_requests=max_requests,
+        request_budget=budget,
+    )
 
 
 def search_bing(
@@ -252,7 +337,8 @@ def search_bing(
         return []
     q_encoded = urllib.parse.quote_plus(query.strip())
     first = max(1, (max(1, int(page)) - 1) * 10 + 1)
-    url = f"https://www.bing.com/search?q={q_encoded}&count={max_results * 2}&first={first}&mkt=en-US&setlang=en"
+    mkt_part = "&mkt=en-US" if _uses_us_market(query) else ""
+    url = f"https://www.bing.com/search?q={q_encoded}&count={max_results * 2}&first={first}{mkt_part}&setlang=en"
     req_headers = {
         "User-Agent": DEFAULT_USER_AGENT,
         "Accept-Language": "en-US,en;q=0.9",
@@ -279,7 +365,45 @@ def search_bing(
                     break
         return results
 
-    return _run_provider("bing_html", _fetch)
+    if policy is not None:
+        policy.check_cancelled_or_expired()
+    if not _is_provider_available("bing_html"):
+        return []
+    t0 = time.perf_counter()
+    try:
+        items = _fetch()
+        is_degraded = len(items) >= 4 and all(score_result_relevance(query, it) < 0.20 for it in items)
+        _record_provider_health(
+            "bing_html",
+            ok=True,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            result_count=len(items),
+            degraded=is_degraded,
+            error="degraded_irrelevant_serp" if is_degraded else None,
+        )
+        if policy is not None:
+            policy.record_provider_call(
+                "bing_html",
+                ok=not is_degraded,
+                paid=False,
+                result_count=len(items),
+                error="degraded_irrelevant_serp" if is_degraded else None,
+            )
+        return items
+    except (CrawlCancelledError, CrawlTimeoutError, BudgetExhaustedError):
+        raise
+    except Exception as exc:
+        _record_provider_health(
+            "bing_html",
+            ok=False,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        if policy is not None:
+            policy.record_provider_call(
+                "bing_html", ok=False, paid=False, error=f"{type(exc).__name__}: {exc}"
+            )
+        return []
 
 
 def search_bing_news_rss(
@@ -288,7 +412,8 @@ def search_bing_news_rss(
     """Zero-key Bing News RSS search returning clean titles, snippets, and unpacked publisher URLs."""
     if not query or not str(query).strip():
         return []
-    url = f"https://www.bing.com/news/search?q={urllib.parse.quote_plus(query.strip())}&format=rss&mkt=en-US"
+    mkt_part = "&mkt=en-US" if _uses_us_market(query) else ""
+    url = f"https://www.bing.com/news/search?q={urllib.parse.quote_plus(query.strip())}&format=rss{mkt_part}&setlang=en"
 
     def _fetch() -> List[Dict[str, str]]:
         results: List[Dict[str, str]] = []
@@ -310,7 +435,7 @@ def search_bing_news_rss(
                     break
         return results
 
-    return _run_provider("bing_news_rss", _fetch)
+    return _run_provider("bing_news_rss", _fetch, policy=policy, paid=False)
 
 
 def search_google_news_rss(
@@ -319,7 +444,8 @@ def search_google_news_rss(
     """Zero-key Google News RSS search exposing publisher URLs, headlines, and entity citations."""
     if not query or not str(query).strip():
         return []
-    url = f"https://news.google.com/rss/search?q={urllib.parse.quote_plus(query.strip())}&hl=en-US&gl=US&ceid=US:en"
+    locale = "hl=en-US&gl=US&ceid=US:en" if _uses_us_market(query) else "hl=en"
+    url = f"https://news.google.com/rss/search?q={urllib.parse.quote_plus(query.strip())}&{locale}"
 
     def _fetch() -> List[Dict[str, str]]:
         results: List[Dict[str, str]] = []
@@ -348,7 +474,7 @@ def search_google_news_rss(
                     break
         return results
 
-    return _run_provider("google_news_rss", _fetch)
+    return _run_provider("google_news_rss", _fetch, policy=policy, paid=False)
 
 
 def search_hn_algolia(
@@ -376,7 +502,7 @@ def search_hn_algolia(
                     break
         return results
 
-    return _run_provider("hn_algolia", _fetch)
+    return _run_provider("hn_algolia", _fetch, policy=policy, paid=False)
 
 
 def search_duckduckgo(
@@ -397,6 +523,10 @@ def search_duckduckgo(
         results: List[Dict[str, str]] = []
         html_text = _search_fetch_text(url, req_headers, policy=policy)
         links = re.findall(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', html_text, re.DOTALL)
+        if not links:
+            low_html = html_text.lower()
+            if "anomaly" in low_html or "challenge-form" in low_html or "bots use duckduckgo" in low_html:
+                raise RuntimeError("bot_challenge_202: DuckDuckGo returned bot-challenge anomaly page")
         snippets = re.findall(r'<a[^>]+class="result__snippet"[^>]*>(.*?)</a>', html_text, re.DOTALL)
         for idx, (raw_link, raw_title) in enumerate(links):
             title = html.unescape(re.sub(r"<[^>]+>", "", raw_title).strip())
@@ -421,7 +551,7 @@ def search_duckduckgo(
                     break
         return results
 
-    return _run_provider("duckduckgo_html", _fetch)
+    return _run_provider("duckduckgo_html", _fetch, policy=policy, paid=False)
 
 
 def search_brave(
@@ -455,7 +585,7 @@ def search_brave(
             })
         return results
 
-    return _run_provider("brave_api", _fetch)
+    return _run_provider("brave_api", _fetch, policy=policy, paid=True)
 
 
 def search_tavily(
@@ -486,9 +616,18 @@ def search_tavily(
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             method="POST",
         )
-        timeout_s = min(float(eff_policy.read_timeout), 10.0)
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        timeout_s = eff_policy.effective_timeout(min(float(eff_policy.read_timeout), 10.0))
+        eff_policy.reserve_request(1)
+        settled = False
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            eff_policy.settle_request(1, outcome="actual")
+            settled = True
+        except Exception:
+            if not settled:
+                eff_policy.settle_request(1, outcome="uncertain")
+            raise
         out: List[Dict[str, str]] = []
         for r in (data.get("results") or [])[:max_results]:
             u = normalize_url(str(r.get("url") or ""))
@@ -501,7 +640,7 @@ def search_tavily(
                 })
         return out
 
-    return _run_provider("tavily_api", _fetch)
+    return _run_provider("tavily_api", _fetch, policy=eff_policy, paid=True)
 
 
 def search_serper(
@@ -530,9 +669,18 @@ def search_serper(
             headers={"Content-Type": "application/json", "X-API-KEY": key},
             method="POST",
         )
-        timeout_s = min(float(eff_policy.read_timeout), 10.0)
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        timeout_s = eff_policy.effective_timeout(min(float(eff_policy.read_timeout), 10.0))
+        eff_policy.reserve_request(1)
+        settled = False
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            eff_policy.settle_request(1, outcome="actual")
+            settled = True
+        except Exception:
+            if not settled:
+                eff_policy.settle_request(1, outcome="uncertain")
+            raise
         out: List[Dict[str, str]] = []
         for r in (data.get("organic") or [])[:max_results]:
             u = normalize_url(str(r.get("link") or ""))
@@ -545,7 +693,7 @@ def search_serper(
                 })
         return out
 
-    return _run_provider("serper_api", _fetch)
+    return _run_provider("serper_api", _fetch, policy=eff_policy, paid=True)
 
 
 def _filter_safe_results(items: List[Dict[str, str]], policy: Optional[NetworkPolicy] = None) -> List[Dict[str, str]]:
@@ -627,6 +775,8 @@ def search_web_live(
     policy: Optional[NetworkPolicy] = None,
     *,
     allow_paid_providers: bool = True,
+    budget: Optional[Any] = None,
+    max_requests: Optional[int] = None,
 ) -> List[Dict[str, str]]:
     """
     Unified zero-API search entry point with relevance filtering and adaptive fallback
@@ -635,10 +785,11 @@ def search_web_live(
     """
     if not query or not str(query).strip():
         return []
+    eff_policy = _prepare_search_policy(policy, budget=budget, max_requests=max_requests)
 
     def _keep_relevant(items: List[Dict[str, str]], min_rel: float = 0.25) -> List[Dict[str, str]]:
         kept: List[Dict[str, str]] = []
-        for it in _filter_safe_results(items, policy=policy):
+        for it in _filter_safe_results(items, policy=eff_policy):
             rel = score_result_relevance(query, it)
             if rel >= min_rel:
                 copy_it = dict(it)
@@ -647,46 +798,60 @@ def search_web_live(
         return kept
 
     paid_results: List[Dict[str, str]] = []
-    if allow_paid_providers:
-        for fn in (search_brave, search_tavily, search_serper):
-            paid_results.extend(_keep_relevant(fn(query, max_results=max_results, policy=policy)))
-            if len(paid_results) >= max(3, max_results):
-                return dedupe_and_rank_results(paid_results, max_results=max_results, query=query)[:max_results]
+    combined: List[Dict[str, str]] = []
+    try:
+        if allow_paid_providers:
+            for fn in (search_brave, search_tavily, search_serper):
+                paid_results.extend(_keep_relevant(fn(query, max_results=max_results, policy=eff_policy)))
+                if len(paid_results) >= max(3, max_results):
+                    return dedupe_and_rank_results(paid_results, max_results=max_results, query=query)[:max_results]
 
-    bing_results = _keep_relevant(search_bing(query, max_results=max_results, policy=policy))
-    combined = paid_results + bing_results
-    if len(combined) >= max(4, max_results):
-        return dedupe_and_rank_results(combined, max_results=max_results, query=query)
+        combined = list(paid_results)
+        bing_results = _keep_relevant(search_bing(query, max_results=max_results, policy=eff_policy))
+        combined.extend(bing_results)
+        if len(combined) >= max(4, max_results):
+            return dedupe_and_rank_results(combined, max_results=max_results, query=query)
 
-    ddg_results = _keep_relevant(search_duckduckgo(query, max_results=max_results, policy=policy))
-    combined.extend(ddg_results)
-    if len(combined) >= min(3, max_results):
-        return dedupe_and_rank_results(combined, max_results=max_results, query=query)
+        ddg_results = _keep_relevant(search_duckduckgo(query, max_results=max_results, policy=eff_policy))
+        combined.extend(ddg_results)
+        if len(combined) >= min(3, max_results):
+            return dedupe_and_rank_results(combined, max_results=max_results, query=query)
 
-    # Zero-key adaptive fallback when HTML SERPs are empty or off-topic (parallelized)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        f_rss = pool.submit(search_bing_news_rss, query, max_results=max_results, policy=policy)
-        f_hn = pool.submit(search_hn_algolia, query, max_results=max_results, policy=policy)
-        for fut in (f_rss, f_hn):
-            try:
-                combined.extend(_keep_relevant(fut.result(), min_rel=0.25))
-            except (CrawlCancelledError, CrawlTimeoutError):
-                raise
-            except Exception:
-                pass
+        # Zero-key adaptive fallback when HTML SERPs are empty or off-topic (parallelized)
+        news_query = _strip_search_modifiers(query)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_rss = pool.submit(search_bing_news_rss, news_query, max_results=max_results, policy=eff_policy)
+            f_hn = (
+                pool.submit(search_hn_algolia, news_query, max_results=max_results, policy=eff_policy)
+                if _is_tech_or_startup_query(query)
+                else None
+            )
+            for fut in [f for f in (f_rss, f_hn) if f is not None]:
+                try:
+                    combined.extend(_keep_relevant(fut.result(), min_rel=0.25))
+                except (CrawlCancelledError, CrawlTimeoutError, BudgetExhaustedError):
+                    f_rss.cancel()
+                    if f_hn is not None:
+                        f_hn.cancel()
+                    raise
+                except Exception:
+                    pass
 
-    if len(combined) < min(2, max_results):
-        for vq in expand_search_queries(query, max_variants=2)[1:]:
-            if policy is not None:
-                policy.check_cancelled_or_expired()
-            combined.extend(_keep_relevant(search_bing_news_rss(vq, max_results=max_results, policy=policy), min_rel=0.25))
-            combined.extend(_keep_relevant(search_bing(vq, max_results=max_results, policy=policy), min_rel=0.25))
+        if len(combined) < min(2, max_results):
+            combined.extend(_keep_relevant(search_google_news_rss(news_query, max_results=max_results, policy=eff_policy), min_rel=0.25))
 
-    if len(combined) < min(2, max_results):
-        combined.extend(_keep_relevant(search_google_news_rss(query, max_results=max_results, policy=policy), min_rel=0.25))
+        if len(combined) < min(2, max_results):
+            for vq in expand_search_queries(query, max_variants=2)[1:]:
+                eff_policy.check_cancelled_or_expired()
+                combined.extend(_keep_relevant(search_bing_news_rss(_strip_search_modifiers(vq), max_results=max_results, policy=eff_policy), min_rel=0.25))
+                if _is_provider_available("bing_html"):
+                    combined.extend(_keep_relevant(search_bing(vq, max_results=max_results, policy=eff_policy), min_rel=0.25))
+    except BudgetExhaustedError:
+        pass
 
-    if combined:
-        return dedupe_and_rank_results(combined, max_results=max_results, query=query)
+    final_pool = combined or paid_results
+    if final_pool:
+        return dedupe_and_rank_results(final_pool, max_results=max_results, query=query)
     return []
 
 
@@ -831,6 +996,8 @@ def federated_search(
     policy: Optional[NetworkPolicy] = None,
     *,
     allow_paid_providers: bool = True,
+    budget: Optional[Any] = None,
+    max_requests: Optional[int] = None,
 ) -> List[Dict[str, str]]:
     """
     Run federated multi-engine search with duplicate-page detection and relevance fallback:
@@ -838,46 +1005,54 @@ def federated_search(
     """
     if not query or not str(query).strip():
         return []
+    eff_policy = _prepare_search_policy(policy, budget=budget, max_requests=max_requests)
     all_raw: List[Dict[str, str]] = []
     eff_pages = max(1, min(int(pages), 3))
     prev_bing_urls: set[str] = set()
     prev_ddg_urls: set[str] = set()
     bing_stopped = False
     ddg_stopped = False
+    budget_hit = False
 
-    for pg in range(1, eff_pages + 1):
-        if policy is not None:
-            policy.check_cancelled_or_expired()
-        if pg == 1 and allow_paid_providers:
-            all_raw.extend(_filter_safe_results(search_brave(query, max_results=max_results, policy=policy), policy=policy))
-            all_raw.extend(_filter_safe_results(search_tavily(query, max_results=max_results, policy=policy), policy=policy))
-            all_raw.extend(_filter_safe_results(search_serper(query, max_results=max_results, policy=policy), policy=policy))
-        if not bing_stopped:
-            b_res = _filter_safe_results(search_bing(query, max_results=max_results, policy=policy, page=pg), policy=policy)
-            b_urls = {_canonical_result_url(r["url"]) for r in b_res}
-            if pg > 1 and b_urls and prev_bing_urls and (len(b_urls & prev_bing_urls) / len(b_urls)) >= 0.8:
-                bing_stopped = True
-            else:
-                prev_bing_urls |= b_urls
-                all_raw.extend(b_res)
-        if not ddg_stopped:
-            d_res = _filter_safe_results(search_duckduckgo(query, max_results=max_results, policy=policy, page=pg), policy=policy)
-            d_urls = {_canonical_result_url(r["url"]) for r in d_res}
-            if pg > 1 and d_urls and prev_ddg_urls and (len(d_urls & prev_ddg_urls) / len(d_urls)) >= 0.8:
-                ddg_stopped = True
-            else:
-                prev_ddg_urls |= d_urls
-                all_raw.extend(d_res)
+    try:
+        for pg in range(1, eff_pages + 1):
+            eff_policy.check_cancelled_or_expired()
+            if pg == 1 and allow_paid_providers:
+                for pfn in (search_brave, search_tavily, search_serper):
+                    all_raw.extend(_filter_safe_results(pfn(query, max_results=max_results, policy=eff_policy), policy=eff_policy))
+            if not bing_stopped:
+                b_res = _filter_safe_results(search_bing(query, max_results=max_results, policy=eff_policy, page=pg), policy=eff_policy)
+                b_urls = {_canonical_result_url(r["url"]) for r in b_res}
+                if pg > 1 and b_urls and prev_bing_urls and (len(b_urls & prev_bing_urls) / len(b_urls)) >= 0.8:
+                    bing_stopped = True
+                else:
+                    prev_bing_urls |= b_urls
+                    all_raw.extend(b_res)
+            if not ddg_stopped:
+                d_res = _filter_safe_results(search_duckduckgo(query, max_results=max_results, policy=eff_policy, page=pg), policy=eff_policy)
+                d_urls = {_canonical_result_url(r["url"]) for r in d_res}
+                if pg > 1 and d_urls and prev_ddg_urls and (len(d_urls & prev_ddg_urls) / len(d_urls)) >= 0.8:
+                    ddg_stopped = True
+                else:
+                    prev_ddg_urls |= d_urls
+                    all_raw.extend(d_res)
+    except BudgetExhaustedError:
+        budget_hit = True
 
     relevant = dedupe_and_rank_results(all_raw, max_results=max_results, query=query, min_relevance=0.25)
     rejected_count = len(all_raw) - len(relevant)
-    if (not relevant) or (len(relevant) < min(2, max_results) and rejected_count >= 2):
+    if (not budget_hit) and ((not relevant) or (len(relevant) < min(2, max_results) and rejected_count >= 2)):
         fallback_items: List[Dict[str, str]] = []
-        fallback_items.extend(_filter_safe_results(search_bing_news_rss(query, max_results=max_results, policy=policy), policy=policy))
-        fallback_items.extend(_filter_safe_results(search_hn_algolia(query, max_results=max_results, policy=policy), policy=policy))
-        if len(relevant) + len(fallback_items) < min(2, max_results):
-            fallback_items.extend(_filter_safe_results(search_google_news_rss(query, max_results=max_results, policy=policy), policy=policy))
-        relevant = dedupe_and_rank_results(all_raw + fallback_items, max_results=max_results, query=query, min_relevance=0.25)
+        news_q = _strip_search_modifiers(query)
+        try:
+            fallback_items.extend(_filter_safe_results(search_bing_news_rss(news_q, max_results=max_results, policy=eff_policy), policy=eff_policy))
+            if _is_tech_or_startup_query(query):
+                fallback_items.extend(_filter_safe_results(search_hn_algolia(news_q, max_results=max_results, policy=eff_policy), policy=eff_policy))
+            if len(relevant) + len(fallback_items) < min(2, max_results):
+                fallback_items.extend(_filter_safe_results(search_google_news_rss(news_q, max_results=max_results, policy=eff_policy), policy=eff_policy))
+        except BudgetExhaustedError:
+            pass
+        relevant = dedupe_and_rank_results(all_raw + fallback_items, max_results=max_results, query=news_q, min_relevance=0.22)
 
     return relevant
 
@@ -901,6 +1076,8 @@ def resolve_official_domain(
     run_web_search: bool = True,
     allow_paid_providers: bool = True,
     allow_educational_institutions: bool = False,
+    budget: Optional[Any] = None,
+    max_requests: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Positive-evidence official domain resolver.
@@ -908,8 +1085,13 @@ def resolve_official_domain(
     Never confirms directories, reference encyclopedias, news, or social profiles as official domains.
     Treats subdomains of the same apex domain consistently without false conflict verdicts.
     """
-    if policy is not None:
-        policy.check_cancelled_or_expired()
+    eff_policy = (
+        _prepare_search_policy(policy, budget=budget, max_requests=max_requests)
+        if (policy is not None or budget is not None or max_requests is not None)
+        else None
+    )
+    if eff_policy is not None:
+        eff_policy.check_cancelled_or_expired()
     clean_name = " ".join((company_name or "").split()).strip()
     if not clean_name:
         return {
@@ -936,7 +1118,7 @@ def resolve_official_domain(
             search_web_live(
                 f"{clean_name} official website",
                 max_results=8,
-                policy=policy,
+                policy=eff_policy,
                 allow_paid_providers=allow_paid_providers,
             )
             if run_web_search
@@ -1027,12 +1209,12 @@ def resolve_official_domain(
         # Parallel direct brand-domain probe inheriting caller pool/cache/deadline/cancel
         slug = "".join(t for t in core_tokens if len(t) >= 2)[:24]
         if len(slug) >= 4:
-            if policy is not None:
-                policy.check_cancelled_or_expired()
-                probe_pol = policy.child(
-                    connect_timeout=min(3.0, policy.connect_timeout),
-                    read_timeout=min(3.5, policy.read_timeout),
-                    max_response_bytes=min(300_000, policy.max_response_bytes),
+            if eff_policy is not None:
+                eff_policy.check_cancelled_or_expired()
+                probe_pol = eff_policy.child(
+                    connect_timeout=min(3.0, eff_policy.connect_timeout),
+                    read_timeout=min(3.5, eff_policy.read_timeout),
+                    max_response_bytes=min(300_000, eff_policy.max_response_bytes),
                     max_redirects=3,
                     max_retries=0,
                     respect_robots=False,
@@ -1070,23 +1252,34 @@ def resolve_official_domain(
                         }
                 return None
 
-            domain_cands = [f"www.{slug}.com", f"{slug}.com", f"{slug}.in", f"{slug}.co.in", f"{slug}.io", f"{slug}.ai"]
+            domain_cands = [f"{slug}.com", f"www.{slug}.com", f"{slug}.in", f"{slug}.co.in", f"{slug}.io", f"{slug}.ai"]
             if is_edu_target:
                 domain_cands = [f"{slug}.ac.in", f"{slug}.edu.in", f"{slug}.edu", f"{slug}.org"] + domain_cands[:2]
-            ppool = ThreadPoolExecutor(max_workers=4)
-            try:
-                futs = [ppool.submit(_probe_one, dc) for dc in domain_cands]
-                for fut in as_completed(futs):
-                    try:
-                        hit = fut.result()
-                        if hit is not None:
-                            return hit
-                    except CrawlCancelledError:
-                        raise
-                    except Exception:
-                        continue
-            finally:
-                ppool.shutdown(wait=False, cancel_futures=True)
+            rem_probe_reqs = eff_policy.remaining_requests() if eff_policy is not None else None
+            if rem_probe_reqs is not None:
+                if rem_probe_reqs <= 0:
+                    domain_cands = []
+                else:
+                    domain_cands = domain_cands[: max(1, min(len(domain_cands), int(rem_probe_reqs)))]
+            if domain_cands:
+                ppool = ThreadPoolExecutor(max_workers=min(4, len(domain_cands)))
+                try:
+                    futs = [ppool.submit(_probe_one, dc) for dc in domain_cands]
+                    for fut in as_completed(futs):
+                        try:
+                            hit = fut.result()
+                            if hit is not None:
+                                for pf in futs:
+                                    pf.cancel()
+                                return hit
+                        except (CrawlCancelledError, BudgetExhaustedError):
+                            for pf in futs:
+                                pf.cancel()
+                            raise
+                        except Exception:
+                            continue
+                finally:
+                    ppool.shutdown(wait=False, cancel_futures=True)
 
     if not candidates:
         return {
@@ -1162,11 +1355,18 @@ def discover_companies(
     goal: str = "",
     max_results: int = 10,
     policy: Optional[NetworkPolicy] = None,
+    budget: Optional[Any] = None,
+    max_requests: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Structured B2B company discovery with positive source filtering.
     Returns fewer valid companies rather than padding with dictionaries/directories.
     """
+    eff_policy = (
+        _prepare_search_policy(policy, budget=budget, max_requests=max_requests)
+        if (policy is not None or budget is not None or max_requests is not None)
+        else None
+    )
     parts = [p.strip() for p in (company_name, industry, products_services, geography) if p and p.strip()]
     if not parts and goal:
         parts = [goal.strip()]
@@ -1182,7 +1382,10 @@ def discover_companies(
 
     raw_hits: List[Dict[str, str]] = []
     for q in queries[:2]:
-        raw_hits.extend(federated_search(q, max_results=max_results * 2, pages=1, policy=policy))
+        try:
+            raw_hits.extend(federated_search(q, max_results=max_results * 2, pages=1, policy=eff_policy))
+        except BudgetExhaustedError:
+            break
 
     deduped = dedupe_and_rank_results(raw_hits, max_results=max_results * 3)
     candidates: List[Dict[str, Any]] = []
@@ -1209,7 +1412,7 @@ def discover_companies(
             continue
         seen_domains.add(host)
 
-        resolved = resolve_official_domain(cand_name, search_results=[item], policy=policy, geography=geography)
+        resolved = resolve_official_domain(cand_name, search_results=[item], policy=eff_policy, geography=geography)
         candidates.append({
             "candidate_name": cand_name,
             "candidate_url": url,

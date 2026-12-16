@@ -152,14 +152,28 @@ class DeclarativeRestProvider:
             req_data = json.dumps(mapped_body).encode("utf-8")
 
         req = urllib.request.Request(full_url, data=req_data, headers=headers, method=method)
+        eff_timeout = policy.effective_timeout(self.config.timeout_s) if policy is not None else self.config.timeout_s
+        if policy is not None:
+            policy.reserve_request(1)
+        settled = False
         try:
-            with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
                 raw = resp.read(2_000_000)
                 parsed = json.loads(raw.decode("utf-8", errors="ignore"))
+            if policy is not None:
+                policy.settle_request(1, outcome="actual")
+                settled = True
         except urllib.error.HTTPError as exc:
+            if policy is not None and not settled:
+                policy.settle_request(1, outcome="actual")
+                settled = True
             # Redact secret from any error text
             msg = f"HTTP {exc.code} from {self.name}"
             raise RuntimeError(msg) from None
+        except Exception:
+            if policy is not None and not settled:
+                policy.settle_request(1, outcome="uncertain")
+            raise
 
         raw_items = _resolve_dot_path(parsed, self.config.response_items_path)
         if not isinstance(raw_items, list):

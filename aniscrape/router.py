@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+from network_security import BudgetExhaustedError, CrawlTimeoutError
+
 
 class ExecutionProfile(str, Enum):
     """Execution depth & cost profile for research and extraction."""
@@ -30,14 +32,6 @@ class EscalationStage(str, Enum):
     EXTERNAL_API_FALLBACK = "EXTERNAL_API_FALLBACK"
 
 
-class BudgetExhaustedError(RuntimeError):
-    """Raised when a shared ResearchBudget dimension is exhausted."""
-
-    def __init__(self, dimension: str, detail: str) -> None:
-        super().__init__(f"Research budget exhausted ({dimension}): {detail}")
-        self.dimension = dimension
-
-
 @dataclass
 class ResearchBudget:
     """Thread-safe shared budget across all stages of a research job."""
@@ -51,9 +45,15 @@ class ResearchBudget:
     max_llm_tokens: int = 0  # 0 = no LLM spending authorized by default
     max_external_api_calls: int = 0  # 0 = free-only by default
     max_cost_usd: float = 0.0
+    discovery_budget_fraction: float = 0.55
+    min_verification_requests: Optional[int] = None
 
     started_monotonic: float = field(default_factory=time.monotonic)
     used_requests: int = 0
+    reserved_requests: int = 0
+    actual_requests: int = 0
+    rejected_requests: int = 0
+    uncertain_requests: int = 0
     used_pages: int = 0
     used_browser_actions: int = 0
     used_research_hops: int = 0
@@ -63,11 +63,46 @@ class ResearchBudget:
     _reserved_cost_usd: float = 0.0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        try:
+            frac = float(self.discovery_budget_fraction)
+        except (TypeError, ValueError):
+            frac = 0.55
+        self.discovery_budget_fraction = min(0.85, max(0.20, frac))
+        if self.min_verification_requests is not None:
+            self.min_verification_requests = max(0, int(self.min_verification_requests))
+
+    def allocate_discovery_verification(
+        self,
+        *,
+        total_requests: Optional[int] = None,
+        remaining_seconds: Optional[float] = None,
+        target_results: int = 10,
+        verify_websites: bool = True,
+        discovery_fraction: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Compute initial soft discovery ceiling and protected verification request/deadline headroom."""
+        eff_req = self.remaining_requests() if total_requests is None else total_requests
+        eff_sec = self.remaining_seconds() if remaining_seconds is None else remaining_seconds
+        eff_frac = self.discovery_budget_fraction if discovery_fraction is None else discovery_fraction
+        return allocate_discovery_verification_budget(
+            total_requests=eff_req,
+            remaining_seconds=eff_sec,
+            target_results=target_results,
+            verify_websites=verify_websites,
+            discovery_fraction=eff_frac,
+            min_verification_requests=self.min_verification_requests,
+        )
+
     def elapsed_seconds(self) -> float:
         return max(0.0, time.monotonic() - self.started_monotonic)
 
     def remaining_seconds(self) -> float:
         return max(0.0, self.max_elapsed_seconds - self.elapsed_seconds())
+
+    def remaining_requests(self) -> int:
+        with self._lock:
+            return max(0, int(self.max_requests) - (self.used_requests + self.reserved_requests))
 
     def check_time(self) -> None:
         if self.elapsed_seconds() > self.max_elapsed_seconds:
@@ -76,11 +111,63 @@ class ResearchBudget:
                 f"{self.elapsed_seconds():.2f}s > {self.max_elapsed_seconds:.2f}s",
             )
 
+    def reserve_request(self, count: int = 1, *, deadline_monotonic: Optional[float] = None) -> str:
+        """Atomically reserve physical HTTP request allowance before dispatch."""
+        n = int(count)
+        with self._lock:
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                self.rejected_requests += max(0, n)
+                raise CrawlTimeoutError("Operation exceeded overall deadline")
+            try:
+                self.check_time()
+            except BudgetExhaustedError:
+                self.rejected_requests += max(0, n)
+                raise
+            if self.max_requests <= 0 or (self.used_requests + self.reserved_requests + n > self.max_requests):
+                self.rejected_requests += max(0, n)
+                raise BudgetExhaustedError(
+                    "requests",
+                    f"{self.used_requests + self.reserved_requests + n} > {self.max_requests}",
+                )
+            self.reserved_requests += n
+            return f"req_{self.used_requests + self.reserved_requests}"
+
+    def settle_request(self, count: int = 1, *, outcome: str = "actual") -> None:
+        """Finalize a reserved request slot as actual, uncertain, rejected, or release."""
+        n = int(count)
+        if n <= 0:
+            return
+        with self._lock:
+            self.reserved_requests = max(0, self.reserved_requests - n)
+            if outcome == "actual":
+                self.actual_requests += n
+                self.used_requests += n
+            elif outcome == "uncertain":
+                self.uncertain_requests += n
+                self.used_requests += n
+            elif outcome == "rejected":
+                self.rejected_requests += n
+
+    def record_rejected(self, count: int = 1) -> None:
+        if count <= 0:
+            return
+        with self._lock:
+            self.rejected_requests += int(count)
+
     def consume_request(self, count: int = 1) -> None:
         with self._lock:
-            self.check_time()
-            if self.used_requests + count > self.max_requests:
-                raise BudgetExhaustedError("requests", f"{self.used_requests + count} > {self.max_requests}")
+            try:
+                self.check_time()
+            except BudgetExhaustedError:
+                self.rejected_requests += max(0, int(count))
+                raise
+            if self.max_requests <= 0 or (self.used_requests + self.reserved_requests + count > self.max_requests):
+                self.rejected_requests += max(0, int(count))
+                raise BudgetExhaustedError(
+                    "requests",
+                    f"{self.used_requests + self.reserved_requests + count} > {self.max_requests}",
+                )
+            self.actual_requests += count
             self.used_requests += count
 
     def consume_page(self, count: int = 1) -> None:
@@ -156,6 +243,11 @@ class ResearchBudget:
                 "elapsed_seconds": round(self.elapsed_seconds(), 4),
                 "max_elapsed_seconds": self.max_elapsed_seconds,
                 "used_requests": self.used_requests,
+                "reserved_requests": self.reserved_requests,
+                "actual_requests": self.actual_requests,
+                "rejected_requests": self.rejected_requests,
+                "uncertain_requests": self.uncertain_requests,
+                "remaining_requests": max(0, int(self.max_requests) - (self.used_requests + self.reserved_requests)),
                 "max_requests": self.max_requests,
                 "used_pages": self.used_pages,
                 "max_pages": self.max_pages,
@@ -169,7 +261,239 @@ class ResearchBudget:
                 "max_external_api_calls": self.max_external_api_calls,
                 "used_cost_usd": round(self.used_cost_usd, 6),
                 "max_cost_usd": self.max_cost_usd,
+                "discovery_budget_fraction": self.discovery_budget_fraction,
             }
+
+
+def allocate_discovery_verification_budget(
+    *,
+    total_requests: Optional[int],
+    remaining_seconds: Optional[float],
+    target_results: int = 10,
+    verify_websites: bool = True,
+    discovery_fraction: float = 0.55,
+    min_verification_requests: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Compute initial adaptive discovery soft ceiling and protected verification headroom.
+    Verification always retains non-zero request and deadline headroom when verify_websites=True
+    and budget >= 2, preventing Phase 1 search/registries from starving candidate verification.
+    """
+    try:
+        eff_frac = min(0.85, max(0.20, float(discovery_fraction)))
+    except (TypeError, ValueError):
+        eff_frac = 0.55
+
+    if not verify_websites:
+        return {
+            "discovery_soft_requests": total_requests,
+            "verification_protected_requests": 0,
+            "discovery_soft_seconds": round(float(remaining_seconds), 3) if remaining_seconds is not None else None,
+            "verification_reserve_seconds": 0.0,
+            "discovery_fraction_applied": 1.0,
+            "verify_websites": False,
+        }
+
+    if total_requests is None:
+        disc_req: Optional[int] = None
+        verify_prot = max(1, min(max(1, int(target_results)), int(min_verification_requests or target_results)))
+        frac_applied = round(eff_frac, 4)
+    elif int(total_requests) <= 0:
+        disc_req = 0
+        verify_prot = 0
+        frac_applied = 0.0
+    elif int(total_requests) == 1:
+        disc_req = 1
+        verify_prot = 0
+        frac_applied = 1.0
+    else:
+        tot = int(total_requests)
+        raw_disc = max(1, min(tot - 1, int(round(tot * eff_frac))))
+        if min_verification_requests is not None:
+            v_floor = max(1, min(tot - 1, int(min_verification_requests)))
+            disc_req = max(1, min(raw_disc, tot - v_floor))
+        else:
+            disc_req = raw_disc
+        verify_prot = max(0, tot - disc_req)
+        frac_applied = round(disc_req / tot, 4)
+
+    if remaining_seconds is None:
+        disc_secs: Optional[float] = None
+        ver_secs = 0.0
+    else:
+        rem_s = max(0.0, float(remaining_seconds))
+        if rem_s <= 2.5:
+            disc_secs = round(rem_s, 3)
+            ver_secs = 0.0
+        else:
+            ver_secs = round(max(1.5, min(rem_s - 1.5, rem_s * (1.0 - eff_frac))), 3)
+            disc_secs = round(max(1.5, rem_s - ver_secs), 3)
+
+    return {
+        "discovery_soft_requests": disc_req,
+        "verification_protected_requests": verify_prot,
+        "discovery_soft_seconds": disc_secs,
+        "verification_reserve_seconds": ver_secs,
+        "discovery_fraction_applied": frac_applied,
+        "verify_websites": True,
+    }
+
+
+def rebalance_discovery_verification_budget(
+    *,
+    remaining_requests: Optional[int],
+    remaining_seconds: float,
+    verified_count: int,
+    target_results: int,
+    pending_direct_count: int,
+    pending_unlinked_count: int,
+    evidence_quality: float,
+    verify_websites: bool,
+    discovery_requests_spent: int,
+    discovery_soft_requests: Optional[int],
+    verification_reserve_seconds: float,
+    raw_hits_count: int = 0,
+    prior_discovery_waves: int = 1,
+) -> Dict[str, Any]:
+    """
+    Dynamically redistribute remaining allowance between additional discovery and verification
+    using candidate yield, evidence quality, remaining deadline, and pending verification demand.
+    """
+    needed = max(0, int(target_results) - int(verified_count))
+    if needed == 0:
+        return {
+            "stop_acquisition": True,
+            "stop_reason": "targets_satisfied",
+            "allow_extra_discovery": False,
+            "extra_discovery_requests": 0,
+            "protected_verification_requests": 0,
+            "reallocation_direction": "stop_acquisition",
+        }
+    if remaining_requests is not None and int(remaining_requests) <= 0:
+        return {
+            "stop_acquisition": True,
+            "stop_reason": "budget_exhausted",
+            "allow_extra_discovery": False,
+            "extra_discovery_requests": 0,
+            "protected_verification_requests": 0,
+            "reallocation_direction": "stop_acquisition",
+        }
+    rem_s = max(0.0, float(remaining_seconds))
+    if rem_s <= 1.0:
+        return {
+            "stop_acquisition": True,
+            "stop_reason": "deadline_headroom_exhausted",
+            "allow_extra_discovery": False,
+            "extra_discovery_requests": 0,
+            "protected_verification_requests": 0,
+            "reallocation_direction": "stop_acquisition",
+        }
+
+    p_direct = max(0, int(pending_direct_count))
+    p_unlinked = max(0, int(pending_unlinked_count))
+    if verify_websites:
+        pending_verify_need = min(needed + 1, p_direct) + min(needed, p_unlinked) * 3
+    else:
+        pending_verify_need = min(needed, p_unlinked) * 2
+
+    rem_req_int = None if remaining_requests is None else max(0, int(remaining_requests))
+
+    # Protect verification deadline/request headroom whenever usable candidates or mined names already await resolution
+    if (p_direct > 0 or p_unlinked > 0) and rem_s <= max(2.5, float(verification_reserve_seconds)):
+        return {
+            "stop_acquisition": False,
+            "stop_reason": None,
+            "allow_extra_discovery": False,
+            "extra_discovery_requests": 0,
+            "protected_verification_requests": rem_req_int if rem_req_int is not None else pending_verify_need,
+            "reallocation_direction": "discovery_to_verification",
+        }
+
+    if (
+        (p_direct + p_unlinked) >= needed
+        or (rem_req_int is not None and pending_verify_need >= rem_req_int and pending_verify_need > 0)
+        or (float(evidence_quality) >= 0.5 and (p_direct + p_unlinked) > 0 and discovery_soft_requests is not None and discovery_requests_spent >= discovery_soft_requests)
+    ):
+        return {
+            "stop_acquisition": False,
+            "stop_reason": None,
+            "allow_extra_discovery": False,
+            "extra_discovery_requests": 0,
+            "protected_verification_requests": rem_req_int if rem_req_int is not None else pending_verify_need,
+            "reallocation_direction": "discovery_to_verification",
+        }
+
+    # Stop early when repeated discovery returned no actionable signals or single remaining request cannot fund verify
+    if (
+        prior_discovery_waves >= 2
+        and raw_hits_count == 0
+        and p_direct == 0
+        and p_unlinked == 0
+        and float(evidence_quality) <= 0.0
+    ):
+        return {
+            "stop_acquisition": True,
+            "stop_reason": "no_progress_unlikely",
+            "allow_extra_discovery": False,
+            "extra_discovery_requests": 0,
+            "protected_verification_requests": 0,
+            "reallocation_direction": "stop_acquisition",
+        }
+
+    if verify_websites and rem_req_int == 1 and pending_verify_need == 0 and raw_hits_count == 0:
+        return {
+            "stop_acquisition": True,
+            "stop_reason": "insufficient_verification_budget",
+            "allow_extra_discovery": False,
+            "extra_discovery_requests": 0,
+            "protected_verification_requests": 1,
+            "reallocation_direction": "stop_acquisition",
+        }
+
+    # Low yield & spare allowance -> dynamically shift surplus verification reserve back into extra discovery
+    future_verify_reserve = (
+        min(needed, max(2, (rem_req_int // 3) if rem_req_int is not None else 2))
+        if verify_websites
+        else 0
+    )
+    if rem_req_int is not None and verify_websites:
+        future_verify_reserve = min(max(1, rem_req_int - 1), future_verify_reserve) if rem_req_int >= 2 else 0
+    protected = max(pending_verify_need, future_verify_reserve)
+
+    if rem_req_int is not None:
+        protected = min(rem_req_int, protected)
+        extra_disc: Optional[int] = max(0, rem_req_int - protected)
+    else:
+        extra_disc = None
+
+    min_time_for_more_disc = 3.5 if verify_websites else 2.0
+    if (extra_disc is not None and (extra_disc <= 0 or (extra_disc == 1 and pending_verify_need > 0))) or rem_s <= min_time_for_more_disc:
+        if pending_verify_need > 0:
+            return {
+                "stop_acquisition": False,
+                "stop_reason": None,
+                "allow_extra_discovery": False,
+                "extra_discovery_requests": 0,
+                "protected_verification_requests": rem_req_int if rem_req_int is not None else pending_verify_need,
+                "reallocation_direction": "discovery_to_verification",
+            }
+        return {
+            "stop_acquisition": True,
+            "stop_reason": "insufficient_verification_headroom",
+            "allow_extra_discovery": False,
+            "extra_discovery_requests": 0,
+            "protected_verification_requests": rem_req_int if rem_req_int is not None else 0,
+            "reallocation_direction": "stop_acquisition",
+        }
+
+    return {
+        "stop_acquisition": False,
+        "stop_reason": None,
+        "allow_extra_discovery": True,
+        "extra_discovery_requests": extra_disc,
+        "protected_verification_requests": protected,
+        "reallocation_direction": "verification_to_discovery",
+    }
 
 
 class InFlightRequestDeduplicator:

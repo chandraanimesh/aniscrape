@@ -50,6 +50,15 @@ class CrawlHTTPError(NetworkSecurityError):
         self.url = url
 
 
+class BudgetExhaustedError(NetworkSecurityError, RuntimeError):
+    """Raised when a shared physical request, byte, or time budget is exhausted."""
+
+    def __init__(self, dimension: str = "requests", detail: str = "") -> None:
+        msg = f"Research budget exhausted ({dimension}): {detail}" if detail else f"Research budget exhausted ({dimension})"
+        super().__init__(msg)
+        self.dimension = dimension
+
+
 BLOCKED_HOSTNAMES = frozenset({
     "localhost",
     "localhost.localdomain",
@@ -128,33 +137,209 @@ class NetworkPolicy:
     transport: Optional[Callable[..., FetchResponse]] = None
     ssl_context: Optional[ssl.SSLContext] = None
     byte_budget: Optional[ByteBudget] = None
+    max_requests: Optional[int] = None
+    request_budget: Optional[Any] = None
     connection_pool: Optional[Any] = None
     response_cache: Optional[Any] = None
     rate_limiter: Optional[Any] = None
-    metrics: Dict[str, int] = field(default_factory=lambda: {"requests_made": 0, "cache_hits": 0})
+    metrics: Dict[str, int] = field(
+        default_factory=lambda: {
+            "requests_made": 0,
+            "actual_requests": 0,
+            "reserved_requests": 0,
+            "rejected_requests": 0,
+            "uncertain_requests": 0,
+            "cache_hits": 0,
+        }
+    )
+    _provider_metrics: Dict[str, Dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
+    _parent_policy: Optional["NetworkPolicy"] = field(default=None, repr=False, compare=False)
+    _parent_cancel_events: Tuple[Any, ...] = field(default=(), repr=False, compare=False)
     _stats_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def record_request(self, *, from_cache: bool = False) -> None:
         with self._stats_lock:
-            key = "cache_hits" if from_cache else "requests_made"
-            self.metrics[key] = self.metrics.get(key, 0) + 1
+            if from_cache:
+                self.metrics["cache_hits"] = self.metrics.get("cache_hits", 0) + 1
+            else:
+                self.metrics["actual_requests"] = self.metrics.get("actual_requests", 0) + 1
+                self.metrics["requests_made"] = self.metrics.get("requests_made", 0) + 1
+        if self._parent_policy is not None:
+            self._parent_policy.record_request(from_cache=from_cache)
 
-    def stats(self) -> Dict[str, int]:
+    def record_rejected(self, count: int = 1) -> None:
+        if count <= 0:
+            return
         with self._stats_lock:
-            return {
+            self.metrics["rejected_requests"] = self.metrics.get("rejected_requests", 0) + count
+        if self._parent_policy is not None:
+            self._parent_policy.record_rejected(count)
+        elif self.request_budget is not None and hasattr(self.request_budget, "record_rejected"):
+            self.request_budget.record_rejected(count)
+
+    def remaining_requests(self) -> Optional[int]:
+        """Return tightest remaining physical request allowance across child, parent, and attached budget."""
+        caps: List[int] = []
+        if self.max_requests is not None:
+            with self._stats_lock:
+                used = self.metrics.get("requests_made", 0) + self.metrics.get("reserved_requests", 0)
+                caps.append(max(0, int(self.max_requests) - used))
+        if self._parent_policy is not None:
+            p_rem = self._parent_policy.remaining_requests()
+            if p_rem is not None:
+                caps.append(max(0, int(p_rem)))
+        elif self.request_budget is not None and hasattr(self.request_budget, "remaining_requests"):
+            caps.append(max(0, int(self.request_budget.remaining_requests())))
+        return min(caps) if caps else None
+
+    def reserve_request(self, count: int = 1) -> int:
+        """Atomically reserve physical request slot(s) before network dispatch, conserving parent + local caps."""
+        self.check_cancelled_or_expired()
+        n = int(count)
+        if n <= 0:
+            return 0
+        upstream_reserved = False
+        if self._parent_policy is not None:
+            self._parent_policy.reserve_request(n)
+            upstream_reserved = True
+        elif self.request_budget is not None:
+            try:
+                if hasattr(self.request_budget, "reserve_request"):
+                    self.request_budget.reserve_request(n, deadline_monotonic=self.deadline_monotonic)
+                else:
+                    self.request_budget.consume_request(n)
+                upstream_reserved = True
+            except Exception as exc:
+                if isinstance(exc, BudgetExhaustedError) or type(exc).__name__ == "BudgetExhaustedError":
+                    with self._stats_lock:
+                        self.metrics["rejected_requests"] = self.metrics.get("rejected_requests", 0) + n
+                raise
+        with self._stats_lock:
+            if self.max_requests is not None:
+                used = self.metrics.get("requests_made", 0) + self.metrics.get("reserved_requests", 0)
+                if int(self.max_requests) <= 0 or used + n > int(self.max_requests):
+                    self.metrics["rejected_requests"] = self.metrics.get("rejected_requests", 0) + n
+                    if upstream_reserved:
+                        if self._parent_policy is not None:
+                            self._parent_policy.settle_request(n, outcome="release")
+                            self._parent_policy.record_rejected(n)
+                        elif self.request_budget is not None:
+                            if hasattr(self.request_budget, "settle_request"):
+                                self.request_budget.settle_request(n, outcome="release")
+                            if hasattr(self.request_budget, "record_rejected"):
+                                self.request_budget.record_rejected(n)
+                    raise BudgetExhaustedError("requests", f"{used + n} > {int(self.max_requests)}")
+            self.metrics["reserved_requests"] = self.metrics.get("reserved_requests", 0) + n
+        return n
+
+    def settle_request(self, count: int = 1, *, outcome: str = "actual") -> None:
+        """Settle a previously reserved physical request slot as actual, uncertain, rejected, or release."""
+        n = int(count)
+        if n <= 0:
+            return
+        with self._stats_lock:
+            self.metrics["reserved_requests"] = max(0, self.metrics.get("reserved_requests", 0) - n)
+            if outcome == "actual":
+                self.metrics["actual_requests"] = self.metrics.get("actual_requests", 0) + n
+                self.metrics["requests_made"] = self.metrics.get("requests_made", 0) + n
+            elif outcome == "uncertain":
+                self.metrics["uncertain_requests"] = self.metrics.get("uncertain_requests", 0) + n
+                self.metrics["requests_made"] = self.metrics.get("requests_made", 0) + n
+            elif outcome == "rejected":
+                self.metrics["rejected_requests"] = self.metrics.get("rejected_requests", 0) + n
+        if self._parent_policy is not None:
+            self._parent_policy.settle_request(n, outcome=outcome)
+        elif self.request_budget is not None and hasattr(self.request_budget, "settle_request"):
+            self.request_budget.settle_request(n, outcome=outcome)
+
+    def record_provider_call(
+        self,
+        provider: str,
+        *,
+        ok: bool,
+        paid: bool = False,
+        result_count: int = 0,
+        error: Optional[str] = None,
+    ) -> None:
+        """Record invocation-scoped search provider call without global bleed."""
+        with self._stats_lock:
+            st = self._provider_metrics.setdefault(
+                provider,
+                {"calls": 0, "success_count": 0, "failure_count": 0, "paid": bool(paid), "results": 0},
+            )
+            st["calls"] += 1
+            st["paid"] = bool(paid)
+            if ok:
+                st["success_count"] += 1
+                st["results"] += int(result_count)
+            else:
+                st["failure_count"] += 1
+                if error:
+                    st["last_error"] = str(error)[:160]
+        if self._parent_policy is not None:
+            self._parent_policy.record_provider_call(
+                provider, ok=ok, paid=paid, result_count=result_count, error=error
+            )
+
+    def provider_stats(self) -> Dict[str, Dict[str, Any]]:
+        with self._stats_lock:
+            return {k: dict(v) for k, v in self._provider_metrics.items()}
+
+    def stats(self) -> Dict[str, Any]:
+        with self._stats_lock:
+            max_req = self.max_requests
+            if max_req is None and self.request_budget is not None:
+                max_req = getattr(self.request_budget, "max_requests", None)
+            out: Dict[str, Any] = {
                 "requests_made": self.metrics.get("requests_made", 0),
+                "actual_requests": self.metrics.get("actual_requests", 0),
+                "reserved_requests": self.metrics.get("reserved_requests", 0),
+                "rejected_requests": self.metrics.get("rejected_requests", 0),
+                "uncertain_requests": self.metrics.get("uncertain_requests", 0),
                 "cache_hits": self.metrics.get("cache_hits", 0),
                 "bytes_downloaded": self.byte_budget.used_bytes if self.byte_budget is not None else 0,
+                "max_requests": max_req,
             }
+        rem = self.remaining_requests()
+        if rem is not None:
+            out["remaining_requests"] = rem
+        return out
 
     def child(self, **overrides: Any) -> "NetworkPolicy":
-        """Create a sub-policy sharing connection_pool, response_cache, byte_budget, metrics, cancel_event, and tightened deadline."""
+        """Create a sub-policy conserving parent/global allowance alongside optional child-local max_requests."""
         parent_dl = self.deadline_monotonic
         child_dl = overrides.pop("deadline_monotonic", parent_dl)
         if parent_dl is not None and child_dl is not None:
             eff_dl: Optional[float] = min(parent_dl, child_dl)
         else:
             eff_dl = child_dl if child_dl is not None else parent_dl
+        has_local_cap = "max_requests" in overrides and overrides["max_requests"] is not None
+        explicit_max_req = overrides.pop("max_requests", self.max_requests)
+        explicit_req_budget = overrides.pop("request_budget", self.request_budget)
+        if has_local_cap:
+            eff_max_req: Optional[int] = max(0, int(explicit_max_req))
+            kw_metrics: Dict[str, int] = {
+                "requests_made": 0,
+                "actual_requests": 0,
+                "reserved_requests": 0,
+                "rejected_requests": 0,
+                "uncertain_requests": 0,
+                "cache_hits": 0,
+            }
+            kw_prov: Dict[str, Dict[str, Any]] = {}
+            kw_lock = threading.Lock()
+            kw_parent: Optional["NetworkPolicy"] = self
+            kw_req_budget = None
+        else:
+            eff_max_req = explicit_max_req
+            kw_metrics = self.metrics
+            kw_prov = self._provider_metrics
+            kw_lock = self._stats_lock
+            kw_parent = self._parent_policy
+            kw_req_budget = explicit_req_budget
+        anc_cancels = list(self._parent_cancel_events)
+        if self.cancel_event is not None and self.cancel_event not in anc_cancels:
+            anc_cancels.append(self.cancel_event)
         kw: Dict[str, Any] = {
             "max_redirects": overrides.pop("max_redirects", self.max_redirects),
             "connect_timeout": overrides.pop("connect_timeout", self.connect_timeout),
@@ -172,11 +357,16 @@ class NetworkPolicy:
             "transport": overrides.pop("transport", self.transport),
             "ssl_context": overrides.pop("ssl_context", self.ssl_context),
             "byte_budget": overrides.pop("byte_budget", self.ensure_budget()),
+            "max_requests": eff_max_req,
+            "request_budget": kw_req_budget,
             "connection_pool": overrides.pop("connection_pool", self.connection_pool),
             "response_cache": overrides.pop("response_cache", self.response_cache),
             "rate_limiter": overrides.pop("rate_limiter", self.rate_limiter),
-            "metrics": self.metrics,
-            "_stats_lock": self._stats_lock,
+            "metrics": kw_metrics,
+            "_provider_metrics": kw_prov,
+            "_parent_policy": kw_parent,
+            "_parent_cancel_events": tuple(anc_cancels),
+            "_stats_lock": kw_lock,
         }
         kw.update(overrides)
         return NetworkPolicy(**kw)
@@ -189,6 +379,9 @@ class NetworkPolicy:
     def check_cancelled_or_expired(self) -> None:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise CrawlCancelledError("Operation cancelled via cooperative cancel_event")
+        for anc_ev in self._parent_cancel_events:
+            if anc_ev is not None and anc_ev.is_set():
+                raise CrawlCancelledError("Operation cancelled via ancestor cancel_event")
         if self.deadline_monotonic is not None and time.monotonic() >= self.deadline_monotonic:
             raise CrawlTimeoutError("Operation exceeded overall deadline")
 
@@ -490,7 +683,7 @@ class RobotsCache:
                     parser = rp
                 # 404/410/5xx without explicit disallow -> fail open for robots when 404;
                 # note that SSRF/TLS/cancel/timeout errors propagate uncaught above.
-            except (UnsafeTargetError, CrawlCancelledError, CrawlTimeoutError):
+            except (UnsafeTargetError, CrawlCancelledError, CrawlTimeoutError, BudgetExhaustedError):
                 raise
             except NetworkSecurityError:
                 parser = None
@@ -631,17 +824,6 @@ def fetch_url_bytes(
     eff_policy = policy or NetworkPolicy()
     eff_policy.check_cancelled_or_expired()
 
-    if eff_policy.transport is not None:
-        return eff_policy.transport(
-            url,
-            policy=eff_policy,
-            method=method,
-            headers=headers,
-            data=data,
-            check_robots=check_robots,
-            raise_for_status=raise_for_status,
-        )
-
     current_url = url.strip()
     current_method = method.upper()
     current_data = data
@@ -676,6 +858,24 @@ def fetch_url_bytes(
                 from_cache=True,
             )
 
+    if eff_policy.transport is not None:
+        eff_policy.reserve_request(1)
+        try:
+            res_t = eff_policy.transport(
+                url,
+                policy=eff_policy,
+                method=method,
+                headers=headers,
+                data=data,
+                check_robots=check_robots,
+                raise_for_status=raise_for_status,
+            )
+            eff_policy.settle_request(1, outcome="actual")
+            return res_t
+        except BaseException:
+            eff_policy.settle_request(1, outcome="uncertain")
+            raise
+
     redirects = 0
     seen_hops: set[str] = set()
 
@@ -697,14 +897,17 @@ def fetch_url_bytes(
 
         for attempt in range(attempts):
             eff_policy.check_cancelled_or_expired()
-            if eff_policy.rate_limiter is not None:
-                eff_policy.rate_limiter.wait_for_slot(
-                    parsed.netloc.lower(),
-                    cancel_event=eff_policy.cancel_event,
-                    deadline_monotonic=eff_policy.deadline_monotonic,
-                )
+            eff_policy.reserve_request(1)
+            dispatched = False
+            settled = False
             try:
-                eff_policy.record_request(from_cache=False)
+                if eff_policy.rate_limiter is not None:
+                    eff_policy.rate_limiter.wait_for_slot(
+                        parsed.netloc.lower(),
+                        cancel_event=eff_policy.cancel_event,
+                        deadline_monotonic=eff_policy.deadline_monotonic,
+                    )
+                dispatched = True
                 exchange_result = _single_pinned_http_exchange(
                     current_url,
                     pinned_ip,
@@ -714,12 +917,19 @@ def fetch_url_bytes(
                     current_data,
                     eff_policy,
                 )
+                eff_policy.settle_request(1, outcome="actual")
+                settled = True
                 if eff_policy.rate_limiter is not None:
                     eff_policy.rate_limiter.record_status(parsed.netloc.lower(), exchange_result[0])
                 break
-            except (UnsafeTargetError, RobotsDisallowedError, ResponseLimitError, CrawlCancelledError):
+            except (UnsafeTargetError, RobotsDisallowedError, ResponseLimitError, CrawlCancelledError, BudgetExhaustedError) as exc:
+                if not settled:
+                    outcome = "actual" if isinstance(exc, ResponseLimitError) else ("uncertain" if dispatched else "release")
+                    eff_policy.settle_request(1, outcome=outcome)
                 raise
             except (CrawlTimeoutError, NetworkSecurityError) as exc:
+                if not settled:
+                    eff_policy.settle_request(1, outcome=("uncertain" if dispatched else "release"))
                 last_exc = exc
                 if attempt + 1 >= attempts:
                     raise
@@ -791,6 +1001,7 @@ def fetch_url_bytes(
 
 
 __all__ = [
+    "BudgetExhaustedError",
     "ByteBudget",
     "CrawlCancelledError",
     "CrawlHTTPError",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from html.parser import HTMLParser
@@ -12,7 +13,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from aniscrape.lead_intel import extract_clean_company_name, normalize_company_name, normalize_domain
 from aniscrape.net_pool import BoundedTTLCache, PinnedConnectionPool
+from aniscrape.router import allocate_discovery_verification_budget, rebalance_discovery_verification_budget
 from network_security import (
+    BudgetExhaustedError,
     CrawlCancelledError,
     CrawlTimeoutError,
     NetworkPolicy,
@@ -35,7 +38,7 @@ from search_engine import (
 
 
 _COMPANY_NAME_HINT_RE = re.compile(
-    r"\b([A-Z][A-Za-z0-9&' -]{2,55}?(?:Pvt\.?\s*Ltd\.?|Private\s+Limited|Limited|Ltd\.?|Inc\.?|LLC|LLP|Corp\.?|Industries|Machinery|Engineering|Technologies|Solutions|Systems|Enterprises|Exports|Works|Hotels|Resorts|Hospitality|University|Institute|Academy))\b"
+    r"\b([A-Z][A-Za-z0-9&' -]{2,55}?(?:Pvt\.?\s*Ltd\.?|Private\s+Limited|Limited|Ltd\.?|Inc\.?|LLC|LLP|Corp\.?|Industries|Machinery|Engineering|Technologies|Solutions|Systems|Enterprises|Exports|Works|Hotels|Resorts|Hospitality|Travels|Tours|Logistics|Consulting|Agency|Partners|Ventures|Group|University|Institute|Academy))\b"
 )
 _LISTICLE_ITEM_RE = re.compile(
     r"(?:^|\n|\s)(?:\d{1,2}[\.\)]\s+)([A-Z][A-Za-z0-9&'\.-]{1,40}(?:\s+(?!\d+[\.\)])[A-Z][A-Za-z0-9&'\.-]{1,30}){0,4})",
@@ -99,17 +102,32 @@ _US_WIDE_MARKERS = ("united states", "usa", "u.s.", "austin", "texas", "californ
 _AHMEDABAD_CLUSTER_MARKERS = _INDIA_CITY_MARKERS["ahmedabad"]
 _INDUSTRY_EXPANSIONS: Dict[str, Tuple[str, ...]] = {
     "manufacturing": ("manufactur", "manufacturer", "factory", "plant", "fabrication", "iso 9001", "production", "exporter", "machining", "engineering"),
-    "machinery": ("machinery", "machine", "machines", "equipment", "cnc", "lathe", "molding", "moulding", "extruder", "pump", "compressor", "engineering", "turnkey", "automation"),
-    "industrial": ("industrial", "engineering", "plant", "automation", "heavy", "precision", "tools", "tooling", "machining"),
-    "saas": ("saas", "software", "cloud", "platform", "api", "subscription", "enterprise", "workflow", "automation", "crm", "erp", "b2b", "pricing", "demo", "analytics", "ai"),
-    "software": ("saas", "software", "cloud", "platform", "api", "app", "application", "enterprise", "developer", "analytics", "automation", "b2b"),
-    "b2b": ("b2b", "enterprise", "business", "platform", "saas", "solutions", "software", "workflow", "pricing", "demo"),
-    "hospitality": ("hospitality", "hotel", "hotels", "resort", "resorts", "rooms", "suites", "booking", "guest", "banquet", "dining", "stays", "inn", "palace"),
-    "hotel": ("hotel", "hotels", "hospitality", "resort", "resorts", "rooms", "suites", "stays", "luxury", "check-in"),
-    "education": ("education", "university", "universities", "college", "colleges", "institute", "edtech", "learning", "students", "courses", "curriculum", "campus", "academic", "degree", "admissions"),
+    "machinery": ("machinery", "machine", "machines", "equipment", "cnc", "lathe", "molding", "moulding", "extruder", "pump", "compressor", "engineering", "turnkey"),
+    "industrial": ("industrial", "engineering", "plant", "heavy", "precision", "tools", "tooling", "machining"),
+    "saas": ("saas", "software as a service", "software", "cloud software", "paas", "workflow", "crm", "erp", "subscription", "developer platform", "api platform", "cybersecurity"),
+    "software": ("saas", "software", "cloud software", "developer", "sdk", "api", "erp", "crm", "workflow", "enterprise software"),
+    "b2b": ("b2b", "enterprise software", "wholesale", "distributor", "saas", "workflow"),
+    "hospitality": ("hospitality", "hotel", "hotels", "resort", "resorts", "rooms", "suites", "banquet", "concierge"),
+    "hotel": ("hotel", "hotels", "hospitality", "resort", "resorts", "rooms", "suites", "check-in"),
+    "travel": ("travel agency", "travel management", "corporate travel", "tours", "ticketing", "itinerary", "business travel", "tmc", "tourism", "flight booking", "hotel booking"),
+    "education": ("education", "university", "universities", "college", "colleges", "institute", "edtech", "students", "courses", "curriculum", "campus", "academic", "degree", "admissions"),
     "university": ("university", "college", "institute", "campus", "admissions", "academic", "degree", "faculty", "education"),
-    "edtech": ("edtech", "learning", "lms", "students", "courses", "education", "training", "upskilling", "platform"),
+    "edtech": ("edtech", "lms", "students", "courses", "education", "upskilling", "teachers"),
 }
+_GENERIC_INDUSTRY_MODIFIERS = frozenset({
+    "b2b", "b2c", "corporate", "commercial", "online", "digital", "platform", "platforms",
+    "app", "apps", "application", "applications", "solutions", "solution", "services", "service",
+    "systems", "system", "group", "groups", "company", "companies", "agency", "agencies",
+    "management", "global", "enterprise", "business", "modern", "premium", "luxury",
+    "top", "best", "provider", "providers", "brand", "indian", "india", "tech", "technology",
+})
+_COMPETING_CATEGORY_TERMS = (
+    "gifting", "gift hamper", "gift box", "furniture rental", "mattress", "sofa rental",
+    "educational technology", "online classes", "teachers", "coaching classes", "tuition",
+    "financial technology", "upi payments", "payments bank", "mutual funds", "stock broking",
+    "social commerce", "fashion boutique", "women clothing", "apparel store", "jewelry",
+    "cosmetics", "food delivery", "grocery", "online shopping",
+)
 _DISQUALIFYING_MEDIA_MARKETPLACE_HINTS = (
     "monthly magazine", "broadcasting sector", "editorial", "subscribe to our magazine",
     "buy now and pickup", "iphone 18", "iphone 17", "apple premium reseller",
@@ -314,7 +332,16 @@ def extract_directory_listings(html_text: str, source_url: str) -> List[Dict[str
         _add(m, "", "company_suffix_pattern")
 
     for h in parser.headings:
-        if any(k in h.lower() for k in ("pvt", "ltd", "inc", "corp", "industries", "machinery", "engineering", "tech", "solutions", "systems", "hotels", "resorts", "university", "institute")):
+        h_low = h.lower()
+        if re.match(r"^\d{1,2}[\.\)]\s+[A-Z]", h) or any(
+            k in h_low
+            for k in (
+                "pvt", "ltd", "inc", "corp", "industries", "machinery", "engineering",
+                "tech", "solutions", "systems", "hotel", "hotels", "resorts",
+                "travel", "tours", "agency", "logistics", "consulting", "ventures",
+                "university", "institute",
+            )
+        ):
             _add(h, "", "directory_heading")
 
     return candidates[:35]
@@ -473,7 +500,7 @@ def query_public_registries(
                             )
                             if len(results) >= max_results:
                                 break
-            except CrawlCancelledError:
+            except (CrawlCancelledError, BudgetExhaustedError):
                 raise
             except Exception:
                 pass
@@ -485,15 +512,15 @@ def query_public_registries(
         country_qid = next((v for k, v in _WIKIDATA_COUNTRY_QIDS.items() if k in geo_low), None)
         sparql = ""
         limit_n = min(50, max(20, max_results * 2))
-        if any(k in ind_low for k in ("saas", "software", "cloud", "crm", "erp", "b2b")):
+        if any(k in ind_low for k in ("saas", "software", "cloud", "crm", "erp")):
             if city_qid:
                 sparql = (
                     "SELECT ?item ?itemLabel ?desc ?website WHERE { "
                     f"?item wdt:P159 {city_qid} . "
                     "?item wdt:P856 ?website . "
-                    "?item schema:description ?desc . FILTER(LANG(?desc)=\"en\") . "
-                    "FILTER(REGEX(?desc, \"software|saas|cloud|tech|data|security|computing|platform\", \"i\")) "
-                    "SERVICE wikibase:label { bd:serviceParam wikibase:language \"en\". } "
+                    '?item schema:description ?desc . FILTER(LANG(?desc)="en") . '
+                    'FILTER(REGEX(?desc, "software|saas|cloud software|paas|cybersecurity|computing|erp|crm|developer", "i")) '
+                    'SERVICE wikibase:label { bd:serviceParam wikibase:language "en". } '
                     f"}} LIMIT {limit_n}"
                 )
             elif country_qid:
@@ -502,8 +529,8 @@ def query_public_registries(
                     f"?item wdt:P17 {country_qid} . "
                     "?item wdt:P31 wd:Q1058914 . "
                     "?item wdt:P856 ?website . "
-                    "OPTIONAL { ?item schema:description ?desc . FILTER(LANG(?desc)=\"en\") } "
-                    "SERVICE wikibase:label { bd:serviceParam wikibase:language \"en\". } "
+                    'OPTIONAL { ?item schema:description ?desc . FILTER(LANG(?desc)="en") } '
+                    'SERVICE wikibase:label { bd:serviceParam wikibase:language "en". } '
                     f"}} LIMIT {limit_n}"
                 )
         elif any(k in ind_low for k in ("hospitality", "hotel", "resort")):
@@ -527,6 +554,24 @@ def query_public_registries(
                 "SERVICE wikibase:label { bd:serviceParam wikibase:language \"en\". } "
                 f"}} LIMIT {limit_n}"
             )
+        elif city_qid or country_qid:
+            ind_pats = [
+                t for t in re.findall(r"[a-z0-9]{3,}", ind_low)
+                if t not in ("the", "and", "for", "with", "companies", "company", "services", "business", "agency", "management", geo_low)
+                and (not geo_low or t not in geo_low.split())
+            ][:6]
+            if ind_pats:
+                regex_pat = "|".join(sorted(set(ind_pats)))
+                loc_clause = f"?item wdt:P159 {city_qid} ." if city_qid else f"?item wdt:P17 {country_qid} ."
+                sparql = (
+                    "SELECT ?item ?itemLabel ?desc ?website WHERE { "
+                    f"{loc_clause} "
+                    "?item wdt:P856 ?website . "
+                    '?item schema:description ?desc . FILTER(LANG(?desc)="en") . '
+                    f'FILTER(REGEX(?desc, "{regex_pat}", "i")) '
+                    'SERVICE wikibase:label { bd:serviceParam wikibase:language "en". } '
+                    f"}} LIMIT {limit_n}"
+                )
         if sparql:
             try:
                 sp_url = "https://query.wikidata.org/sparql?format=json&query=" + urllib.parse.quote(sparql)
@@ -535,7 +580,7 @@ def query_public_registries(
                     policy=eff_policy.child(connect_timeout=min(4.0, eff_policy.connect_timeout), read_timeout=min(7.0, eff_policy.read_timeout)),
                     check_robots=False,
                     raise_for_status=False,
-                    headers={"Accept": "application/sparql-results+json", "User-Agent": "Aniscrape/2.7.1 (+https://aniscrape.local)"},
+                    headers={"Accept": "application/sparql-results+json", "User-Agent": "Aniscrape/2.7.5 (+https://aniscrape.local)"},
                 )
                 if 200 <= resp.status_code < 300 and resp.body:
                     rows = json.loads(resp.body.decode("utf-8", errors="ignore")).get("results", {}).get("bindings", [])
@@ -547,7 +592,11 @@ def query_public_registries(
                         web = str((row.get("website") or {}).get("value") or "").strip()
                         desc = str((row.get("desc") or {}).get("value") or "").strip()
                         uri = str((row.get("item") or {}).get("value") or sp_url)
-                        if any(bad in desc.lower() for bad in ("defunct", "former", "dissolved", "non-profit", "foundation")):
+                        w_host = urllib.parse.urlsplit(web).netloc.lower()
+                        if (
+                            any(bad in desc.lower() for bad in ("defunct", "former", "dissolved", "non-profit", "foundation", "public transport", "government agency", "state-owned"))
+                            or w_host.endswith((".gov", ".gov.in", ".nic.in"))
+                        ):
                             continue
                         if lbl and web.startswith("http") and not lbl.startswith("Q"):
                             full_desc = "; ".join(x for x in (desc, hq_ctx) if x) or f"{industry} {geography}".strip()
@@ -560,10 +609,24 @@ def query_public_registries(
                             )
                             if len(results) >= max_results:
                                 break
-            except CrawlCancelledError:
+            except (CrawlCancelledError, BudgetExhaustedError):
                 raise
             except Exception:
                 pass
+
+    is_category_phrase = bool(
+        industry
+        or any(
+            k in clean_q.lower()
+            for k in (
+                "hotel", "hotels", "agency", "agencies", "company", "companies",
+                "saas", "software", "travel", "management", "services", "manufactur",
+                "industry", "industries", "solutions", "universit", "college", "logistics",
+            )
+        )
+    )
+    if is_category_phrase:
+        return results[:max_results]
 
     q_variants = [clean_q] if clean_q else []
     q_tokens = [w for w in re.findall(r"[A-Za-z0-9]{3,}", clean_q) if w.lower() not in ("companies", "b2b", "in", "for", "and")]
@@ -588,7 +651,7 @@ def query_public_registries(
                             source_url=gleif_url,
                             lei=(entry.get("relationships") or {}).get("lei-records", {}).get("data", {}).get("id"),
                         )
-        except CrawlCancelledError:
+        except (CrawlCancelledError, BudgetExhaustedError):
             raise
         except Exception:
             pass
@@ -631,12 +694,19 @@ def query_public_registries(
                                 registry="Wikidata",
                                 source_url=f"https://www.wikidata.org/wiki/{entry.get('id', '')}",
                             )
-        except CrawlCancelledError:
+        except (CrawlCancelledError, BudgetExhaustedError):
             raise
         except Exception:
             pass
 
     return results[:max_results]
+
+
+def _word_present(term: str, haystack: str) -> bool:
+    t = (term or "").strip().lower()
+    if not t or not haystack:
+        return False
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", haystack))
 
 
 def verify_geography_and_industry(
@@ -645,16 +715,23 @@ def verify_geography_and_industry(
     expected_geography: str = "",
     expected_industry: str = "",
     candidate_url: str = "",
+    primary_description: str = "",
+    is_primary_source: bool = True,
 ) -> Dict[str, Any]:
     """
     Strictly verify whether observed website/snippet text matches requested geography and industry.
-    Supports city-specific targeting (Ahmedabad, Austin, etc.) and country/region targeting
-    without falsely penalizing domestic cities on country-wide searches.
+    Distinguishes verified, inferred, unknown, and contradicted evidence states using word boundaries,
+    core industry tokens vs generic modifiers, and primary-category contradiction checks.
     """
     hay = (text or "").lower()
+    lead_hay = f"{primary_description} {(text or '')[:1000]}".lower()
+    prim_desc_low = (primary_description or "").lower()
     url_low = (candidate_url or "").lower()
     geo_tokens = [g for g in re.findall(r"[a-z0-9]{2,}", expected_geography.lower()) if g not in ("city", "state", "region", "country", "the", "and")]
-    ind_tokens = [i for i in re.findall(r"[a-z0-9]{3,}", expected_industry.lower()) if i not in ("companies", "company", "business", "services", "in", "for", "and")]
+    ind_tokens = [i for i in re.findall(r"[a-z0-9]{2,}", expected_industry.lower()) if i not in ("in", "for", "and", "of", "the", "to", "or", "with")]
+    core_ind_tokens = [t for t in ind_tokens if t not in _GENERIC_INDUSTRY_MODIFIERS and len(t) >= 3] or [
+        t for t in ind_tokens if len(t) >= 3
+    ]
 
     primary_geo = next((g for g in geo_tokens if g in _INDIA_CITY_MARKERS or g in _US_CITY_MARKERS), geo_tokens[0] if geo_tokens else "")
     is_country_india = geo_tokens == ["india"] or (primary_geo == "india" and len(geo_tokens) == 1)
@@ -699,31 +776,87 @@ def verify_geography_and_industry(
     else:
         geo_ok = False
 
-    expanded_ind: Set[str] = set(ind_tokens)
-    for tok in ind_tokens:
-        for base_k, syns in _INDUSTRY_EXPANSIONS.items():
-            if tok.startswith(base_k[:4]) or tok == base_k:
-                expanded_ind.update(syns)
+    if geo_ok is None:
+        geo_state = "unknown"
+    elif conflicting_geos and geo_ok is False:
+        geo_state = "contradicted"
+    elif geo_ok is True:
+        geo_state = "verified" if is_primary_source else "inferred"
+    else:
+        geo_state = "unknown"
 
-    ind_hits = sorted({t for t in expanded_ind if t in hay})
+    core_vocab: Set[str] = set()
+    support_vocab: Set[str] = set()
+    for tok in core_ind_tokens:
+        core_vocab.add(tok)
+        if len(tok) > 5 and tok.endswith("ies"):
+            core_vocab.add(tok[:-3] + "y")
+        elif len(tok) > 4 and tok.endswith("s"):
+            core_vocab.add(tok[:-1])
+        for base_k, syns in _INDUSTRY_EXPANSIONS.items():
+            if tok == base_k or (len(tok) >= 4 and len(base_k) >= 4 and tok.startswith(base_k[:4])):
+                core_vocab.update(syns)
+    for tok in ind_tokens:
+        if tok not in core_vocab:
+            support_vocab.add(tok)
+
+    core_hits = sorted({t for t in core_vocab if _word_present(t, hay)})
+    lead_core_hits = sorted({t for t in core_vocab if _word_present(t, lead_hay)})
+    support_hits = sorted({t for t in support_vocab if _word_present(t, hay)})
+    ind_hits = sorted(set(core_hits + support_hits))
+
     disqualified = any(bad in hay for bad in _DISQUALIFYING_MEDIA_MARKETPLACE_HINTS)
+    # Contradiction: explicit competing category phrase appears in primary description/lead while primary description lacks requested core terms
+    exp_low = expected_industry.lower()
+    competing_hits = [
+        ct for ct in _COMPETING_CATEGORY_TERMS
+        if _word_present(ct, f"{prim_desc_low} {hay[:1200]}") and ct not in exp_low and ct not in core_vocab
+    ]
+    primary_desc_core_hits = [t for t in core_vocab if _word_present(t, prim_desc_low)] if prim_desc_low.strip() else []
+    explicit_contradiction = bool(
+        disqualified
+        or (competing_hits and not primary_desc_core_hits and len(lead_core_hits) < 2)
+    )
+
     if not ind_tokens:
         ind_ok: Optional[bool] = None
-    elif disqualified:
+        ind_state = "unknown"
+    elif explicit_contradiction:
         ind_ok = False
-    elif any(k in ("manufacturer", "manufacturing") for k in ind_tokens):
-        has_mfg = any(k in hay for k in ("manufactur", "factory", "plant", "fabrication", "exporter & manufacturer", "producer", "oem"))
-        has_prod = bool(ind_hits)
-        ind_ok = has_mfg or (len(ind_hits) >= 2 and has_prod)
+        ind_state = "contradicted"
+    elif any(k in ("manufacturer", "manufacturing") for k in core_ind_tokens):
+        has_mfg = any(_word_present(k, hay) for k in ("manufactur", "manufacturing", "manufacturer", "factory", "plant", "fabrication", "producer", "oem"))
+        if is_primary_source and (has_mfg or len(core_hits) >= 2):
+            ind_ok = True
+            ind_state = "verified"
+        elif core_hits:
+            ind_ok = None
+            ind_state = "inferred"
+        else:
+            ind_ok = False
+            ind_state = "unknown"
     else:
-        ind_ok = bool(ind_hits)
+        strong_primary = bool(lead_core_hits or len(core_hits) >= 2)
+        if is_primary_source and core_hits and strong_primary:
+            ind_ok = True
+            ind_state = "verified"
+        elif core_hits or support_hits:
+            ind_ok = None if core_hits else False
+            ind_state = "inferred"
+        else:
+            ind_ok = False
+            ind_state = "unknown"
 
     return {
         "geography_verified": geo_ok,
+        "geography_state": geo_state,
         "geography_matched_terms": sorted(set(geo_hits + cluster_hits + (["pin_380xxx"] if pin_hit and primary_geo.startswith("ahm") else ([] if not pin_hit else ["zip_787xx"])))),
         "conflicting_locations": conflicting_geos,
         "industry_verified": ind_ok,
+        "industry_state": ind_state,
         "industry_matched_terms": ind_hits[:10],
+        "core_industry_matched_terms": core_hits[:10],
+        "competing_category_signals": competing_hits[:5],
         "disqualified_noise": disqualified,
     }
 
@@ -782,15 +915,17 @@ def _build_industry_discovery_queries(
         if "austin" in geo_s.lower() or "texas" in geo_s.lower():
             queries.append(f"B2B software companies based in {geo_s}".strip())
     elif any(k in ind_low for k in ("hospitality", "hotel", "resort")):
-        queries.append(f"hotel chains resorts group {geo_s} official website".strip())
-        queries.append(f"top hospitality hotel companies {geo_s}".strip())
+        queries.append(f"{base_query} official website".strip())
+        queries.append(f"top {base_query}".strip())
     elif _is_education_vertical(industry, goal):
         queries.append(f"universities colleges institutes {geo_s} official".strip())
         queries.append(f"top edtech universities {geo_s}".strip())
-    else:
-        # Industrial / manufacturing / general B2B
+    elif any(k in ind_low for k in ("manufactur", "machinery", "industrial", "equipment", "factory", "exporter", "supplier", "engineering", "cnc", "pump", "chemical", "textile", "pharma")):
         queries.append(f"{base_query} companies".strip())
         queries.append(f"{base_query} manufacturers exporters directory".strip())
+    else:
+        queries.append(f"{base_query} official website".strip())
+        queries.append(f"top {base_query}".strip())
 
     out: List[str] = []
     seen_q: Set[str] = set()
@@ -813,10 +948,10 @@ def _city_scoped_directory_urls(industry: str, geography: str) -> List[str]:
         if "austin" in geo_low:
             return ["https://www.builtinaustin.com/companies"]
         return []
-    # Skip India-centric manufacturing directories on US regions or hospitality/education queries
+    # Skip India-centric manufacturing directories unless industry reflects physical/industrial goods
     if any(k in geo_low for k in ("usa", "united states", "austin", "texas", "california", "uk", "europe")):
         return []
-    if any(k in ind_low for k in ("hospitality", "hotel", "education", "university", "edtech")):
+    if not any(k in ind_low for k in ("manufactur", "machinery", "industrial", "equipment", "factory", "exporter", "supplier", "hardware", "chemical", "textile", "metal", "cnc", "pump", "packaging", "plastic", "pharma", "steel")):
         return []
 
     city_slug = geo_words[0]
@@ -854,8 +989,7 @@ def _verify_candidate_homepage(
     if not url or not is_safe_url(url, policy=policy, resolve_dns=False):
         return {**cand, "candidate_url": url, "website_reachable": False}
 
-    verify_pol = NetworkPolicy(
-        allow_private_targets=policy.allow_private_targets,
+    verify_pol = policy.child(
         connect_timeout=min(3.5, policy.connect_timeout),
         read_timeout=min(4.5, policy.read_timeout),
         max_response_bytes=min(750_000, policy.max_response_bytes),
@@ -863,8 +997,6 @@ def _verify_candidate_homepage(
         max_redirects=3,
         max_retries=0,
         respect_robots=False,
-        cancel_event=policy.cancel_event,
-        deadline_monotonic=policy.deadline_monotonic,
     )
     dir_ctx = cand.get("directory_location_context") or ""
     try:
@@ -887,23 +1019,38 @@ def _verify_candidate_homepage(
                     "is_official_domain": False,
                 }
 
-            # Conflict-check live homepage text first so registry/directory context never masks a wrong-city HQ
+            # Check live homepage text directly; never let secondary directory/registry snippets override a missing or contradicted industry match
+            prim_desc = f"{dir_ctx} {cand.get('snippet', '')} {title}".strip()
             ver_page = verify_geography_and_industry(
                 full_txt,
                 expected_geography=geography,
                 expected_industry=industry,
                 candidate_url=final_u,
+                primary_description=prim_desc,
+                is_primary_source=True,
             )
-            combined_text = f"{cand.get('company_name', '')} {cand.get('snippet', '')} {dir_ctx} {full_txt}"
-            ver = verify_geography_and_industry(
-                combined_text,
-                expected_geography=geography,
-                expected_industry=industry,
-                candidate_url=final_u,
-            )
-            if ver_page["conflicting_locations"] and not ver_page["geography_verified"]:
-                ver["geography_verified"] = False
-                ver["conflicting_locations"] = ver_page["conflicting_locations"]
+            geo_ok = ver_page["geography_verified"]
+            geo_state = ver_page["geography_state"]
+            matched_geo_terms = list(ver_page["geography_matched_terms"])
+            conflicting_locs = list(ver_page["conflicting_locations"])
+            if geo_state == "unknown" and dir_ctx and geography:
+                ver_ctx = verify_geography_and_industry(
+                    f"{cand.get('company_name', '')} {dir_ctx}",
+                    expected_geography=geography,
+                    expected_industry="",
+                    candidate_url=final_u,
+                    is_primary_source=False,
+                )
+                if ver_ctx["geography_verified"] is True and not conflicting_locs:
+                    geo_ok = True
+                    geo_state = "inferred"
+                    matched_geo_terms = sorted(set(matched_geo_terms + list(ver_ctx["geography_matched_terms"])))
+
+            ind_state = ver_page["industry_state"]
+            ind_ok = True if ind_state == "verified" else (False if ind_state == "contradicted" else None)
+            if conflicting_locs and geo_ok is not True:
+                geo_ok = False
+                geo_state = "contradicted"
 
             # Extract & verify company-associated emails + published phone numbers
             raw_html_snip = resp.body[:250_000].decode("utf-8", errors="ignore")
@@ -955,12 +1102,25 @@ def _verify_candidate_homepage(
 
             clean_disp = extract_clean_company_name(cand.get("company_name") or title or host, fallback_domain=host)
             evidence_snippet = (loc_snips[0] if loc_snips else full_txt[:220]).strip()
-            is_official_flag = (not ver["disqualified_noise"]) and (src_cls not in disallowed_cls)
-            res_status = (
-                "confirmed"
-                if (is_official_flag and ver["geography_verified"] is not False and ver["industry_verified"] is not False)
-                else "rejected"
-            )
+            is_official_flag = (not ver_page["disqualified_noise"]) and (src_cls not in disallowed_cls)
+            id_state = "verified" if is_official_flag else "contradicted"
+            if (not is_official_flag) or geo_state == "contradicted" or ind_state == "contradicted":
+                fit_state = "contradicted"
+                res_status = "rejected"
+            elif (not industry or ind_state == "verified") and (not geography or geo_state in ("verified", "inferred")):
+                # Aniscrape has no seller context/criteria; never claim verified seller commercial fit here.
+                fit_state = "unknown"
+                res_status = "confirmed"
+            else:
+                fit_state = "unknown"
+                res_status = "identity_only"
+            ev_states = {
+                "identity": id_state,
+                "official_domain": id_state,
+                "industry": ind_state,
+                "geography": geo_state,
+                "commercial_fit": fit_state,
+            }
             return {
                 **cand,
                 "company_name": clean_disp,
@@ -968,13 +1128,16 @@ def _verify_candidate_homepage(
                 "resolved_domain": host,
                 "website_reachable": True,
                 "page_title": title or clean_disp,
-                "geography_verified": ver["geography_verified"],
-                "industry_verified": ver["industry_verified"],
-                "matched_geography_terms": ver["geography_matched_terms"],
-                "matched_industry_terms": ver["industry_matched_terms"],
-                "conflicting_locations": ver["conflicting_locations"],
+                "geography_verified": geo_ok,
+                "industry_verified": ind_ok,
+                "matched_geography_terms": matched_geo_terms,
+                "matched_industry_terms": ver_page["industry_matched_terms"],
+                "core_industry_matched_terms": ver_page.get("core_industry_matched_terms", []),
+                "competing_category_signals": ver_page.get("competing_category_signals", []),
+                "conflicting_locations": conflicting_locs,
                 "resolution_status": res_status,
-                "is_official_domain": is_official_flag and res_status == "confirmed",
+                "is_official_domain": is_official_flag,
+                "evidence_states": ev_states,
                 "contacts": [
                     {
                         "contact_type": bc.contact_type,
@@ -1001,14 +1164,34 @@ def _verify_candidate_homepage(
                         "source_type": "html",
                         "content_hash": resp.content_hash,
                         "snippet": evidence_snippet[:240],
-                        "verification_status": "VERIFIED" if (ver["geography_verified"] and ver["industry_verified"]) else "OBSERVED",
+                        "verification_status": "VERIFIED" if res_status == "confirmed" else ("CONFLICTING" if res_status == "rejected" else "OBSERVED"),
                     }
                 ],
             }
-    except Exception:
-        pass
+        else:
+            return {
+                **cand,
+                "candidate_url": normalize_url(resp.final_url or url),
+                "website_reachable": False,
+                "http_status": resp.status_code,
+                "verification_failure_reason": (
+                    f"access_restricted_http_{resp.status_code}"
+                    if resp.status_code in (401, 403, 429)
+                    else (f"http_status_{resp.status_code}" if resp.status_code else "empty_response")
+                ),
+            }
+    except (CrawlCancelledError, BudgetExhaustedError):
+        raise
+    except Exception as exc:
+        return {
+            **cand,
+            "candidate_url": url,
+            "website_reachable": False,
+            "http_status": None,
+            "verification_failure_reason": f"network_{type(exc).__name__}",
+        }
 
-    return {**cand, "candidate_url": url, "website_reachable": False}
+    return {**cand, "candidate_url": url, "website_reachable": False, "http_status": None, "verification_failure_reason": "network_unreachable"}
 
 
 def _prepare_bounded_policy(
@@ -1017,8 +1200,10 @@ def _prepare_bounded_policy(
     timeout_seconds: float,
     connect_timeout: float = 5.0,
     read_timeout: float = 6.0,
+    budget: Optional[Any] = None,
+    max_requests: Optional[int] = None,
 ) -> Tuple[NetworkPolicy, bool]:
-    """Create a bounded child policy sharing pool/cache/metrics/cancel with a strict shared deadline."""
+    """Create a bounded child policy sharing pool/cache/metrics/budget/cancel with a strict shared deadline."""
     dl = time.monotonic() + max(1.0, float(timeout_seconds))
     if policy is not None:
         pool = policy.connection_pool or PinnedConnectionPool()
@@ -1031,6 +1216,8 @@ def _prepare_bounded_policy(
                 deadline_monotonic=dl,
                 connection_pool=pool,
                 response_cache=cache,
+                request_budget=budget if budget is not None else policy.request_budget,
+                max_requests=max_requests if max_requests is not None else policy.max_requests,
             ),
             owns_pool,
         )
@@ -1041,6 +1228,8 @@ def _prepare_bounded_policy(
             max_response_bytes=1_500_000,
             max_total_bytes=15_000_000,
             deadline_monotonic=dl,
+            max_requests=max_requests,
+            request_budget=budget,
             connection_pool=PinnedConnectionPool(),
             response_cache=BoundedTTLCache(max_entries=256, ttl_seconds=300.0),
         ),
@@ -1052,6 +1241,30 @@ def _remaining_seconds(policy: NetworkPolicy, floor: float = 0.25) -> float:
     if policy.deadline_monotonic is None:
         return 30.0
     return max(floor, policy.deadline_monotonic - time.monotonic())
+
+
+def _compute_discovery_evidence_quality(
+    *,
+    verified_candidates: List[Dict[str, Any]],
+    pending_direct_count: int,
+    unlinked_names: List[Dict[str, Any]],
+    target_results: int,
+) -> float:
+    """Compute bounded [0.0, 1.0] evidence quality score from observed discovery/verification signals."""
+    high_conf_sources = {"directory_profile_anchor", "directory_heading", "listicle_text"}
+    high_unlinked = sum(
+        1 for u in unlinked_names
+        if str(u.get("extraction_source") or "").startswith("registry:")
+        or str(u.get("extraction_source") or "") in high_conf_sources
+    )
+    low_unlinked = max(0, len(unlinked_names) - high_unlinked)
+    score = (
+        len(verified_candidates) * 1.0
+        + max(0, pending_direct_count) * 0.65
+        + min(max(1, target_results), high_unlinked) * 0.35
+        + min(max(1, target_results), low_unlinked) * 0.15
+    )
+    return round(min(1.0, score / max(1.0, float(max(1, target_results)))), 3)
 
 
 def deep_discover_companies(
@@ -1068,15 +1281,28 @@ def deep_discover_companies(
     timeout_seconds: float = 35.0,
     policy: Optional[NetworkPolicy] = None,
     allow_paid_providers: bool = True,
+    budget: Optional[Any] = None,
+    max_requests: Optional[int] = None,
+    discovery_budget_fraction: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Bounded adaptive multi-source B2B company discovery pipeline:
-    Industry-specific Search & Directories -> Entity Extraction from Articles/Lists/Registries ->
-    Bounded Web Domain Resolution -> Parallel Official Website Verification & Contact Validation ->
-    Partial Verified Return on Deadline with Provider Diagnostics (separate free vs paid tracking).
+    Configurable discovery soft ceiling (default 55%) + protected verification headroom ->
+    Early pipelined candidate verification -> Dynamic budget reallocation by yield, quality, and time ->
+    Bounded Domain Resolution & Official Website Verification -> Early Stop & Partial Return.
     """
-    eff_policy, owns_pool = _prepare_bounded_policy(policy, timeout_seconds=timeout_seconds, connect_timeout=4.5, read_timeout=5.5)
+    eff_policy, owns_pool = _prepare_bounded_policy(
+        policy,
+        timeout_seconds=timeout_seconds,
+        connect_timeout=4.5,
+        read_timeout=5.5,
+        budget=budget,
+        max_requests=max_requests,
+    )
     timed_out = False
+    budget_exhausted = False
+    stop_reason: Optional[str] = None
+    allocation_trace: List[Dict[str, Any]] = []
     try:
         if not geography and goal:
             geo_m = re.search(
@@ -1107,26 +1333,71 @@ def deep_discover_companies(
             products_services=products_services,
             goal=goal,
         ) or [base_query]
-        queries_executed: List[str] = list(queries[:1])
+        queries_executed: List[str] = []
 
         city_dirs = _city_scoped_directory_urls(expected_ind, geography) if (use_directories and geography) else []
         raw_hits: List[Dict[str, str]] = []
-        extracted_company_names: List[Dict[str, Any]] = []
+        seen_hit_urls: Set[str] = set()
+        seen_domains: Set[str] = set()
+        seen_names: Set[str] = set()
+        raw_candidates: List[Dict[str, Any]] = []
+        verified_candidates: List[Dict[str, Any]] = []
+        identity_only_candidates: List[Dict[str, Any]] = []
+        unlinked_names: List[Dict[str, Any]] = []
         inspected_dirs: List[str] = []
+        extra_info_urls: List[str] = []
         filtered_out = 0
         filtered_reasons: Dict[str, int] = {
             "non_company_source": 0,
+            "access_restricted": 0,
             "unreachable": 0,
             "geo_mismatch": 0,
             "industry_mismatch": 0,
+            "industry_contradicted": 0,
+            "identity_only": 0,
             "disqualified_noise": 0,
         }
         dup_skipped = 0
         geo_primary = (re.findall(r"[a-z]{3,}", geography.lower()) or [""])[0]
+        pool_budget = max_results * 2
+        _SKIP_SCRAPE_DIRS = ("booking.com", "goibibo.com", "makemytrip.com", "agoda.com", "tripadvisor.", "facebook.com", "linkedin.com", "youtube.com")
 
-        def _fetch_dir(durl: str, *, require_geo_head: bool = True) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
-            eff_policy.check_cancelled_or_expired()
-            resp = fetch_url_bytes(durl, policy=eff_policy, check_robots=eff_policy.respect_robots, raise_for_status=False)
+        eff_frac = (
+            discovery_budget_fraction
+            if discovery_budget_fraction is not None
+            else getattr(eff_policy.request_budget, "discovery_budget_fraction", 0.55)
+        )
+        rem_reqs_init = eff_policy.remaining_requests()
+        rem_secs_init = _remaining_seconds(eff_policy, floor=0.0)
+        init_alloc = allocate_discovery_verification_budget(
+            total_requests=rem_reqs_init,
+            remaining_seconds=rem_secs_init,
+            target_results=max_results,
+            verify_websites=verify_websites,
+            discovery_fraction=float(eff_frac if eff_frac is not None else 0.55),
+            min_verification_requests=getattr(eff_policy.request_budget, "min_verification_requests", None),
+        )
+        allocation_trace.append({"stage": "initial", **init_alloc})
+        soft_disc_cap = init_alloc["discovery_soft_requests"]
+        disc_soft_secs = init_alloc["discovery_soft_seconds"]
+        verify_reserve_secs = float(init_alloc["verification_reserve_seconds"] or 0.0)
+
+        def _sync_global_limits() -> None:
+            nonlocal budget_exhausted, timed_out
+            rem_now = eff_policy.remaining_requests()
+            if rem_now is not None and rem_now <= 0:
+                budget_exhausted = True
+            if eff_policy.deadline_monotonic is not None and time.monotonic() >= eff_policy.deadline_monotonic:
+                timed_out = True
+
+        def _targets_satisfied() -> bool:
+            if len(verified_candidates) < max_results:
+                return False
+            return all(c.get("geography_verified") is True or not geography for c in verified_candidates)
+
+        def _fetch_dir(durl: str, *, fetch_pol: NetworkPolicy, require_geo_head: bool = True) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+            fetch_pol.check_cancelled_or_expired()
+            resp = fetch_url_bytes(durl, policy=fetch_pol, check_robots=fetch_pol.respect_robots, raise_for_status=False)
             if 200 <= resp.status_code < 400 and resp.body:
                 html_txt = resp.body.decode("utf-8", errors="ignore")
                 dir_head = html_txt[:6000].lower()
@@ -1139,281 +1410,554 @@ def deep_discover_companies(
                 return durl, found_items
             return None
 
-        # Phase 1: Execute primary federated search + city-scoped directories + open public registries concurrently
-        pool = ThreadPoolExecutor(max_workers=6)
-        try:
-            f_search = pool.submit(
-                federated_search,
-                queries[0],
-                max_results=max(8, max_results),
-                pages=1,
-                policy=eff_policy,
-                allow_paid_providers=allow_paid_providers,
-            )
-            f_dirs = [pool.submit(_fetch_dir, d) for d in city_dirs[:4]]
-            f_reg = (
-                pool.submit(
-                    query_public_registries,
-                    company_name or f"{expected_ind} {geography}".strip(),
-                    geography=geography,
-                    industry=expected_ind,
-                    max_results=max(12, max_results),
-                    policy=eff_policy,
-                )
-                if use_registries
-                else None
-            )
-            try:
-                raw_hits.extend(f_search.result(timeout=_remaining_seconds(eff_policy)))
-            except CrawlCancelledError:
-                raise
-            except (CrawlTimeoutError, FuturesTimeoutError):
-                timed_out = True
-            except Exception:
-                pass
-            for fd in f_dirs:
-                try:
-                    res_dir = fd.result(timeout=_remaining_seconds(eff_policy))
-                    if res_dir is not None:
-                        inspected_dirs.append(res_dir[0])
-                        extracted_company_names.extend(res_dir[1])
-                except CrawlCancelledError:
-                    raise
-                except (CrawlTimeoutError, FuturesTimeoutError):
-                    timed_out = True
-                except Exception:
-                    pass
-            if f_reg is not None:
-                try:
-                    reg_items = f_reg.result(timeout=_remaining_seconds(eff_policy))
-                    for ri in reg_items:
-                        extracted_company_names.append({
-                            "company_name": ri["company_name"],
-                            "outbound_url": ri.get("website_url"),
-                            "directory_source_url": ri["source_url"],
-                            "directory_location_context": ri.get("description", ""),
-                            "extraction_source": f"registry:{ri['registry']}",
-                        })
-                except CrawlCancelledError:
-                    raise
-                except (CrawlTimeoutError, FuturesTimeoutError):
-                    timed_out = True
-                except Exception:
-                    pass
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+        def _ingest_results(
+            *,
+            new_hits: Optional[List[Dict[str, str]]] = None,
+            new_entities: Optional[List[Dict[str, Any]]] = None,
+        ) -> List[Dict[str, Any]]:
+            nonlocal filtered_out, dup_skipped
+            newly_ready: List[Dict[str, Any]] = []
+            batch_hits: List[Dict[str, str]] = []
+            for h in (new_hits or []):
+                u = normalize_url(h.get("url", ""))
+                if not u or u in seen_hit_urls:
+                    continue
+                seen_hit_urls.add(u)
+                raw_hits.append(h)
+                batch_hits.append(h)
 
-        # Adaptive Query #2 when Phase 1 hits + outbound anchors < max_results
-        if not timed_out and len(raw_hits) + len(extracted_company_names) < max_results and len(queries) > 1 and _remaining_seconds(eff_policy, floor=0.0) > 4.0:
-            queries_executed.append(queries[1])
-            try:
-                raw_hits.extend(
-                    federated_search(
-                        queries[1],
-                        max_results=max(8, max_results),
-                        pages=1,
-                        policy=eff_policy,
-                        allow_paid_providers=allow_paid_providers,
+            if batch_hits:
+                ranked = dedupe_and_rank_results(batch_hits, max_results=max(12, max_results * 3))
+                for item in ranked:
+                    url = normalize_url(item.get("url", ""))
+                    host = urllib.parse.urlsplit(url).netloc.lower().removeprefix("www.")
+                    if not host:
+                        continue
+                    title_val = item.get("title", "")
+                    snip_val = item.get("snippet", "")
+                    eng_val = str(item.get("engines") or item.get("engine") or "")
+                    src_class = item.get("source_class") or classify_search_source(url, title_val, snip_val)
+                    is_news_feed = "news rss" in eng_val.lower()
+                    is_valid_target_cls = (
+                        src_class in ("official_company", "unknown_source")
+                        or (is_edu_vertical and src_class == "educational_institution")
                     )
-                )
-            except CrawlCancelledError:
-                raise
-            except (CrawlTimeoutError, FuturesTimeoutError):
-                timed_out = True
-            except Exception:
-                pass
+                    if is_news_feed or not is_valid_target_cls:
+                        filtered_out += 1
+                        filtered_reasons["non_company_source"] += 1
+                        for mined in _extract_entities_from_snippet_or_news(title_val, snip_val, url):
+                            new_entities = list(new_entities or [])
+                            new_entities.append(mined)
+                        if (
+                            use_directories
+                            and src_class in ("business_directory", "news_source")
+                            and not (src_class == "news_source" and (urllib.parse.urlsplit(url).path or "/") in ("", "/"))
+                            and url not in inspected_dirs
+                            and url not in extra_info_urls
+                            and len(extra_info_urls) < 3
+                            and not any(skip in host for skip in _SKIP_SCRAPE_DIRS)
+                        ):
+                            extra_info_urls.append(url)
+                        continue
 
-        # Classify search hits: keep official candidates, and mine entities from informational articles/directories
-        deduped = dedupe_and_rank_results(raw_hits, max_results=max(12, max_results * 3))
-        raw_candidates: List[Dict[str, Any]] = []
-        seen_domains: Set[str] = set()
-        seen_names: Set[str] = set()
-        extra_info_urls: List[str] = []
-        _SKIP_SCRAPE_DIRS = ("booking.com", "goibibo.com", "makemytrip.com", "agoda.com", "tripadvisor.", "facebook.com", "linkedin.com", "youtube.com")
-
-        for item in deduped:
-            url = normalize_url(item.get("url", ""))
-            host = urllib.parse.urlsplit(url).netloc.lower().removeprefix("www.")
-            if not host:
-                continue
-            title_val = item.get("title", "")
-            snip_val = item.get("snippet", "")
-            eng_val = str(item.get("engines") or item.get("engine") or "")
-            src_class = item.get("source_class") or classify_search_source(url, title_val, snip_val)
-            is_news_feed = "news rss" in eng_val.lower()
-            is_valid_target_cls = (
-                src_class in ("official_company", "unknown_source")
-                or (is_edu_vertical and src_class == "educational_institution")
-            )
-            if is_news_feed or not is_valid_target_cls:
-                filtered_out += 1
-                filtered_reasons["non_company_source"] += 1
-                # Mine named companies from news/listicles/directories cleanly
-                extracted_company_names.extend(_extract_entities_from_snippet_or_news(title_val, snip_val, url))
-                if (
-                    use_directories
-                    and src_class in ("business_directory", "news_source")
-                    and url not in inspected_dirs
-                    and url not in extra_info_urls
-                    and len(extra_info_urls) < 3
-                    and not any(skip in host for skip in _SKIP_SCRAPE_DIRS)
-                ):
-                    extra_info_urls.append(url)
-                continue
-
-            cand_name = extract_clean_company_name(re.split(r"\s*[|\-–—:]\s*", title_val)[0].strip() or title_val, fallback_domain=host)
-            if host in seen_domains or cand_name.lower() in seen_names:
-                dup_skipped += 1
-                continue
-            ver = verify_geography_and_industry(
-                f"{title_val} {snip_val}",
-                expected_geography=geography,
-                expected_industry=expected_ind,
-                candidate_url=url,
-            )
-            if ver["disqualified_noise"]:
-                filtered_out += 1
-                filtered_reasons["disqualified_noise"] += 1
-                continue
-            if ver["conflicting_locations"]:
-                filtered_out += 1
-                filtered_reasons["geo_mismatch"] += 1
-                continue
-            seen_domains.add(host)
-            seen_names.add(cand_name.lower())
-            resolved = resolve_official_domain(
-                cand_name,
-                search_results=[item],
-                policy=eff_policy,
-                geography=geography,
-                run_web_search=False,
-                allow_educational_institutions=is_edu_vertical,
-            )
-            raw_candidates.append({
-                "company_name": cand_name,
-                "candidate_url": url,
-                "resolved_domain": host,
-                "is_official_domain": resolved["is_official_domain"],
-                "resolution_status": resolved["resolution_status"],
-                "discovery_source": f"direct_search:{eng_val or 'web'}",
-                "source_url": url,
-                "geography_verified": ver["geography_verified"],
-                "industry_verified": ver["industry_verified"],
-                "snippet": snip_val,
-                "source_provenance": {"discovery_source": eng_val or "web", "source_url": url},
-            })
-
-        outbound_count = sum(1 for e in extracted_company_names if e.get("outbound_url"))
-        if extra_info_urls and not timed_out and (len(raw_candidates) + outbound_count) < max_results and _remaining_seconds(eff_policy, floor=0.0) > 3.0:
-            epool = ThreadPoolExecutor(max_workers=3)
-            try:
-                for fd in [epool.submit(_fetch_dir, d, require_geo_head=False) for d in extra_info_urls]:
-                    try:
-                        res_dir = fd.result(timeout=_remaining_seconds(eff_policy))
-                        if res_dir is not None:
-                            inspected_dirs.append(res_dir[0])
-                            extracted_company_names.extend(res_dir[1])
-                    except CrawlCancelledError:
-                        raise
-                    except (CrawlTimeoutError, FuturesTimeoutError):
-                        timed_out = True
-                    except Exception:
-                        pass
-            finally:
-                epool.shutdown(wait=False, cancel_futures=True)
-
-        # Collect outbound-linked directory/listicle entries first (deduplicated)
-        unlinked_names: List[Dict[str, Any]] = []
-        pool_budget = max_results * 2
-        for entry in extracted_company_names:
-            cname = extract_clean_company_name(entry["company_name"])
-            c_low = cname.lower()
-            if not cname or c_low in seen_names:
-                dup_skipped += 1
-                continue
-            if entry.get("outbound_url"):
-                ourl = normalize_url(entry["outbound_url"])
-                host = urllib.parse.urlsplit(ourl).netloc.lower().removeprefix("www.")
-                if host and host not in seen_domains:
+                    cand_name = extract_clean_company_name(re.split(r"\s*[|\-–—:]\s*", title_val)[0].strip() or title_val, fallback_domain=host)
+                    if host in seen_domains or cand_name.lower() in seen_names:
+                        dup_skipped += 1
+                        continue
+                    ver = verify_geography_and_industry(
+                        f"{title_val} {snip_val}",
+                        expected_geography=geography,
+                        expected_industry=expected_ind,
+                        candidate_url=url,
+                    )
+                    if ver["disqualified_noise"]:
+                        filtered_out += 1
+                        filtered_reasons["disqualified_noise"] += 1
+                        continue
+                    if ver["conflicting_locations"]:
+                        filtered_out += 1
+                        filtered_reasons["geo_mismatch"] += 1
+                        continue
                     seen_domains.add(host)
-                    seen_names.add(c_low)
-                    raw_candidates.append({
-                        "company_name": cname,
-                        "candidate_url": ourl,
-                        "resolved_domain": host,
-                        "is_official_domain": True,
-                        "resolution_status": "candidate",
-                        "discovery_source": entry["extraction_source"],
-                        "source_url": entry["directory_source_url"],
-                        "directory_location_context": entry.get("directory_location_context", ""),
-                        "geography_verified": None,
-                        "industry_verified": None,
-                        "snippet": f"Extracted from {entry['directory_source_url']}",
-                    })
-                    if len(raw_candidates) >= pool_budget:
-                        break
-                else:
-                    dup_skipped += 1
-            else:
-                seen_names.add(c_low)
-                unlinked_names.append({**entry, "company_name": cname})
-
-        # Phase 2: Verify direct & outbound candidates concurrently
-        verified_candidates: List[Dict[str, Any]] = []
-        if verify_websites and raw_candidates:
-            vpool = ThreadPoolExecutor(max_workers=8)
-            try:
-                futs = [
-                    vpool.submit(
-                        _verify_candidate_homepage,
-                        c,
-                        geography=geography,
-                        industry=expected_ind,
+                    seen_names.add(cand_name.lower())
+                    resolved = resolve_official_domain(
+                        cand_name,
+                        search_results=[item],
                         policy=eff_policy,
+                        geography=geography,
+                        run_web_search=False,
                         allow_educational_institutions=is_edu_vertical,
                     )
-                    for c in raw_candidates[:pool_budget]
-                ]
+                    cand_obj = {
+                        "company_name": cand_name,
+                        "candidate_url": url,
+                        "resolved_domain": host,
+                        "is_official_domain": resolved["is_official_domain"],
+                        "resolution_status": resolved["resolution_status"],
+                        "discovery_source": f"direct_search:{eng_val or 'web'}",
+                        "source_url": url,
+                        "geography_verified": ver["geography_verified"],
+                        "industry_verified": ver["industry_verified"],
+                        "snippet": snip_val,
+                        "source_provenance": {"discovery_source": eng_val or "web", "source_url": url},
+                    }
+                    raw_candidates.append(cand_obj)
+                    newly_ready.append(cand_obj)
+
+            for entry in (new_entities or []):
+                cname = extract_clean_company_name(entry.get("company_name") or "")
+                c_low = cname.lower()
+                if not cname or c_low in seen_names:
+                    dup_skipped += 1
+                    continue
+                if entry.get("outbound_url"):
+                    ourl = normalize_url(entry["outbound_url"])
+                    host = urllib.parse.urlsplit(ourl).netloc.lower().removeprefix("www.")
+                    if host and host not in seen_domains and len(raw_candidates) < pool_budget:
+                        seen_domains.add(host)
+                        seen_names.add(c_low)
+                        cand_obj = {
+                            "company_name": cname,
+                            "candidate_url": ourl,
+                            "resolved_domain": host,
+                            "is_official_domain": True,
+                            "resolution_status": "candidate",
+                            "discovery_source": entry.get("extraction_source") or "directory_outbound",
+                            "source_url": entry.get("directory_source_url") or ourl,
+                            "directory_location_context": entry.get("directory_location_context", ""),
+                            "geography_verified": None,
+                            "industry_verified": None,
+                            "snippet": f"Extracted from {entry.get('directory_source_url') or ourl}",
+                        }
+                        raw_candidates.append(cand_obj)
+                        newly_ready.append(cand_obj)
+                    else:
+                        dup_skipped += 1
+                else:
+                    seen_names.add(c_low)
+                    unlinked_names.append({**entry, "company_name": cname})
+            return newly_ready
+
+        def _is_relevant_verified(vc: Dict[str, Any]) -> bool:
+            if not verify_websites:
+                return bool(vc.get("is_official_domain"))
+            if not vc.get("is_official_domain"):
+                return False
+            evs = vc.get("evidence_states") or {}
+            ind_st = str(evs.get("industry") or "").lower()
+            geo_st = str(evs.get("geography") or "").lower()
+            if geography and (geo_st == "contradicted" or vc.get("geography_verified") is False):
+                return False
+            if expected_ind:
+                if ind_st:
+                    return ind_st == "verified"
+                return vc.get("industry_verified") is True
+            return True
+
+        def _accept_verified_candidate(vc: Dict[str, Any]) -> None:
+            nonlocal filtered_out
+            if vc.get("website_reachable") is False:
+                filtered_out += 1
+                vfail = str(vc.get("verification_failure_reason") or "")
+                if vfail.startswith(("access_restricted_", "rate_limited_")) or vc.get("http_status") in (401, 403, 429):
+                    filtered_reasons["access_restricted"] += 1
+                else:
+                    filtered_reasons["unreachable"] += 1
+                return
+            if vc.get("is_official_domain") is False:
+                filtered_out += 1
+                filtered_reasons["non_company_source"] += 1
+                return
+            evs = vc.get("evidence_states") or {}
+            if geography and (evs.get("geography") == "contradicted" or vc.get("geography_verified") is False):
+                filtered_out += 1
+                filtered_reasons["geo_mismatch"] += 1
+                return
+            if expected_ind and (evs.get("industry") == "contradicted" or vc.get("industry_verified") is False):
+                filtered_out += 1
+                filtered_reasons["industry_mismatch"] += 1
+                if evs.get("industry") == "contradicted":
+                    filtered_reasons["industry_contradicted"] += 1
+                return
+            if expected_ind and not _is_relevant_verified(vc):
+                filtered_out += 1
+                filtered_reasons["identity_only"] += 1
+                identity_only_candidates.append(vc)
+                return
+            verified_candidates.append(vc)
+
+        discovery_waves_run = 0
+        disc_spent_total = 0
+
+        if rem_reqs_init is not None and rem_reqs_init <= 0:
+            budget_exhausted = True
+            stop_reason = "budget_exhausted"
+            eff_policy.record_rejected(1)
+        else:
+            phase1_cancel = threading.Event()
+            if eff_policy.cancel_event is not None and eff_policy.cancel_event.is_set():
+                phase1_cancel.set()
+            disc_dl = eff_policy.deadline_monotonic
+            if verify_websites and disc_soft_secs is not None:
+                soft_dl = time.monotonic() + max(0.5, float(disc_soft_secs))
+                disc_dl = min(eff_policy.deadline_monotonic, soft_dl) if eff_policy.deadline_monotonic is not None else soft_dl
+            disc_kw: Dict[str, Any] = {
+                "cancel_event": phase1_cancel,
+                "deadline_monotonic": disc_dl,
+            }
+            if soft_disc_cap is not None:
+                disc_kw["max_requests"] = soft_disc_cap
+            disc_pol = eff_policy.child(**disc_kw)
+
+            vpool = ThreadPoolExecutor(max_workers=6) if verify_websites else None
+            early_vfuts: List[Any] = []
+            submitted_verify = 0
+
+            def _submit_early_verify(batch: List[Dict[str, Any]]) -> None:
+                nonlocal submitted_verify
+                if not verify_websites or vpool is None:
+                    for c_item in batch:
+                        verified_candidates.append(c_item)
+                    return
+                for cand_obj in batch:
+                    if submitted_verify >= pool_budget or _targets_satisfied():
+                        break
+                    rem_v = eff_policy.remaining_requests()
+                    if rem_v is not None and rem_v <= 0:
+                        break
+                    submitted_verify += 1
+                    early_vfuts.append(
+                        vpool.submit(
+                            _verify_candidate_homepage,
+                            cand_obj,
+                            geography=geography,
+                            industry=expected_ind,
+                            policy=eff_policy,
+                            allow_educational_institutions=is_edu_vertical,
+                        )
+                    )
+
+            def _drain_ready_verifications() -> None:
+                nonlocal budget_exhausted
+                for vf in list(early_vfuts):
+                    if not vf.done():
+                        continue
+                    early_vfuts.remove(vf)
+                    try:
+                        _accept_verified_candidate(vf.result())
+                    except CrawlCancelledError:
+                        raise
+                    except BudgetExhaustedError:
+                        _sync_global_limits()
+                    except Exception:
+                        pass
+
+            # Phase 1a: Primary discovery bounded by discovery soft ceiling + pipelined early verification
+            discovery_waves_run += 1
+            queries_executed.append(queries[0])
+            p1_pool = ThreadPoolExecutor(max_workers=6)
+            p1_futs: Dict[Any, str] = {}
+            try:
+                f_search = p1_pool.submit(
+                    federated_search,
+                    queries[0],
+                    max_results=max(8, max_results),
+                    pages=1,
+                    policy=disc_pol,
+                    allow_paid_providers=allow_paid_providers,
+                )
+                p1_futs[f_search] = "search"
+                if soft_disc_cap is None or soft_disc_cap >= 3:
+                    dir_lim = 2 if (soft_disc_cap is not None and soft_disc_cap <= 6) else 4
+                    for d_url in city_dirs[:dir_lim]:
+                        fd = p1_pool.submit(_fetch_dir, d_url, fetch_pol=disc_pol)
+                        p1_futs[fd] = "dir"
+                    if use_registries:
+                        f_reg = p1_pool.submit(
+                            query_public_registries,
+                            company_name or f"{expected_ind} {geography}".strip(),
+                            geography=geography,
+                            industry=expected_ind,
+                            max_results=max(12, max_results),
+                            policy=disc_pol,
+                        )
+                        p1_futs[f_reg] = "reg"
+
+                p1_wait = _remaining_seconds(disc_pol, floor=0.25)
                 try:
-                    for fut in as_completed(futs, timeout=_remaining_seconds(eff_policy)):
-                        eff_policy.check_cancelled_or_expired()
+                    for fut in as_completed(list(p1_futs.keys()), timeout=p1_wait):
+                        kind = p1_futs[fut]
                         try:
-                            vc = fut.result()
+                            res_obj = fut.result()
                         except CrawlCancelledError:
-                            raise
+                            if eff_policy.cancel_event is not None and eff_policy.cancel_event.is_set():
+                                raise
+                            continue
+                        except BudgetExhaustedError:
+                            _sync_global_limits()
+                            continue
+                        except (CrawlTimeoutError, FuturesTimeoutError):
+                            _sync_global_limits()
+                            continue
                         except Exception:
                             continue
-                        if vc.get("website_reachable") is False:
-                            filtered_out += 1
-                            filtered_reasons["unreachable"] += 1
+
+                        if kind == "search" and isinstance(res_obj, list):
+                            ready_batch = _ingest_results(new_hits=res_obj)
+                            _submit_early_verify(ready_batch)
+                        elif kind == "dir" and res_obj is not None:
+                            inspected_dirs.append(res_obj[0])
+                            ready_batch = _ingest_results(new_entities=res_obj[1])
+                            _submit_early_verify(ready_batch)
+                        elif kind == "reg" and isinstance(res_obj, list):
+                            reg_ents = [
+                                {
+                                    "company_name": ri["company_name"],
+                                    "outbound_url": ri.get("website_url"),
+                                    "directory_source_url": ri["source_url"],
+                                    "directory_location_context": ri.get("description", ""),
+                                    "extraction_source": f"registry:{ri['registry']}",
+                                }
+                                for ri in res_obj
+                            ]
+                            ready_batch = _ingest_results(new_entities=reg_ents)
+                            _submit_early_verify(ready_batch)
+
+                        _drain_ready_verifications()
+                        if _targets_satisfied():
+                            stop_reason = "targets_satisfied"
+                            phase1_cancel.set()
+                            for pf in p1_futs:
+                                pf.cancel()
+                            break
+                except FuturesTimeoutError:
+                    _sync_global_limits()
+            finally:
+                phase1_cancel.set()
+                for pf in p1_futs:
+                    pf.cancel()
+                p1_pool.shutdown(wait=False, cancel_futures=True)
+
+            # Finish already-submitted Phase 2 early verifications before reallocation decision
+            if early_vfuts:
+                try:
+                    for vf in as_completed(early_vfuts, timeout=_remaining_seconds(eff_policy)):
+                        eff_policy.check_cancelled_or_expired()
+                        try:
+                            _accept_verified_candidate(vf.result())
+                        except CrawlCancelledError:
+                            raise
+                        except BudgetExhaustedError:
+                            _sync_global_limits()
+                            for pf in early_vfuts:
+                                pf.cancel()
+                            break
+                        except Exception:
                             continue
-                        if vc.get("is_official_domain") is False:
-                            filtered_out += 1
-                            filtered_reasons["non_company_source"] += 1
-                            continue
-                        if geography and vc.get("geography_verified") is False:
-                            filtered_out += 1
-                            filtered_reasons["geo_mismatch"] += 1
-                            continue
-                        if expected_ind and vc.get("industry_verified") is False:
-                            filtered_out += 1
-                            filtered_reasons["industry_mismatch"] += 1
-                            continue
-                        verified_candidates.append(vc)
-                        if len(verified_candidates) >= max_results and all(
-                            c.get("geography_verified") is True or not geography for c in verified_candidates
-                        ):
+                        if _targets_satisfied():
+                            stop_reason = "targets_satisfied"
+                            for pf in early_vfuts:
+                                pf.cancel()
                             break
                 except (CrawlTimeoutError, FuturesTimeoutError):
-                    timed_out = True
-            finally:
-                vpool.shutdown(wait=False, cancel_futures=True)
-        else:
-            verified_candidates = raw_candidates
+                    _sync_global_limits()
 
-        # Phase 3: Bounded web resolution for remaining unlinked names (skipping extra registry wait since Phase 1 ran it)
+            disc_stats = disc_pol.stats()
+            disc_spent_total += int(disc_stats.get("actual_requests", 0)) + int(disc_stats.get("uncertain_requests", 0))
+
+            # Dynamic reallocation gate before Adaptive Query #2 and extra directory scraping
+            _sync_global_limits()
+            if _targets_satisfied():
+                stop_reason = "targets_satisfied"
+            elif not timed_out and not budget_exhausted:
+                ev_quality = _compute_discovery_evidence_quality(
+                    verified_candidates=verified_candidates,
+                    pending_direct_count=0,
+                    unlinked_names=unlinked_names,
+                    target_results=max_results,
+                )
+                realloc = rebalance_discovery_verification_budget(
+                    remaining_requests=eff_policy.remaining_requests(),
+                    remaining_seconds=_remaining_seconds(eff_policy, floor=0.0),
+                    verified_count=len(verified_candidates),
+                    target_results=max_results,
+                    pending_direct_count=0,
+                    pending_unlinked_count=len(unlinked_names),
+                    evidence_quality=ev_quality,
+                    verify_websites=verify_websites,
+                    discovery_requests_spent=disc_spent_total,
+                    discovery_soft_requests=soft_disc_cap,
+                    verification_reserve_seconds=verify_reserve_secs,
+                    raw_hits_count=len(raw_hits),
+                    prior_discovery_waves=discovery_waves_run,
+                )
+                allocation_trace.append({
+                    "stage": "post_phase1a_early_verify",
+                    "evidence_quality": ev_quality,
+                    "discovery_requests_spent": disc_spent_total,
+                    "verified_count": len(verified_candidates),
+                    "unlinked_pending": len(unlinked_names),
+                    **realloc,
+                })
+                if realloc["stop_acquisition"] and stop_reason is None:
+                    stop_reason = realloc["stop_reason"]
+
+                extra_cap = realloc.get("extra_discovery_requests")
+                if realloc["allow_extra_discovery"] and not realloc["stop_acquisition"] and ((len(queries) > 1) or extra_info_urls):
+                    extra_dl = eff_policy.deadline_monotonic
+                    if verify_websites and verify_reserve_secs > 0.0 and eff_policy.deadline_monotonic is not None:
+                        guarded = eff_policy.deadline_monotonic - min(verify_reserve_secs, max(1.5, _remaining_seconds(eff_policy, floor=0.0) * 0.35))
+                        if guarded > time.monotonic() + 1.0:
+                            extra_dl = guarded
+                    extra_kw: Dict[str, Any] = {"deadline_monotonic": extra_dl}
+                    if extra_cap is not None:
+                        extra_kw["max_requests"] = int(extra_cap)
+                    extra_disc_pol = eff_policy.child(**extra_kw)
+
+                    if (
+                        len(queries) > 1
+                        and not _targets_satisfied()
+                        and (extra_disc_pol.remaining_requests() is None or extra_disc_pol.remaining_requests() > 0)
+                        and _remaining_seconds(extra_disc_pol, floor=0.0) > 1.5
+                    ):
+                        discovery_waves_run += 1
+                        queries_executed.append(queries[1])
+                        try:
+                            q2_hits = federated_search(
+                                queries[1],
+                                max_results=max(8, max_results),
+                                pages=1,
+                                policy=extra_disc_pol,
+                                allow_paid_providers=allow_paid_providers,
+                            )
+                            q2_ready = _ingest_results(new_hits=q2_hits)
+                            if q2_ready and verify_websites and vpool is not None:
+                                q2_futs = [
+                                    vpool.submit(
+                                        _verify_candidate_homepage,
+                                        c,
+                                        geography=geography,
+                                        industry=expected_ind,
+                                        policy=eff_policy,
+                                        allow_educational_institutions=is_edu_vertical,
+                                    )
+                                    for c in q2_ready[: max(1, max_results - len(verified_candidates) + 2)]
+                                ]
+                                for qf in as_completed(q2_futs, timeout=_remaining_seconds(eff_policy)):
+                                    eff_policy.check_cancelled_or_expired()
+                                    try:
+                                        _accept_verified_candidate(qf.result())
+                                    except (BudgetExhaustedError, Exception):
+                                        _sync_global_limits()
+                                    if _targets_satisfied():
+                                        stop_reason = "targets_satisfied"
+                                        break
+                            elif q2_ready and not verify_websites:
+                                verified_candidates.extend(q2_ready)
+                        except CrawlCancelledError:
+                            raise
+                        except (BudgetExhaustedError, CrawlTimeoutError, FuturesTimeoutError):
+                            _sync_global_limits()
+                        except Exception:
+                            pass
+
+                    # Check progress again before scraping extra informational URLs
+                    _sync_global_limits()
+                    if (
+                        extra_info_urls
+                        and not _targets_satisfied()
+                        and not timed_out
+                        and not budget_exhausted
+                        and (extra_disc_pol.remaining_requests() is None or extra_disc_pol.remaining_requests() > 0)
+                        and _remaining_seconds(extra_disc_pol, floor=0.0) > 1.5
+                    ):
+                        ev_quality_q2 = _compute_discovery_evidence_quality(
+                            verified_candidates=verified_candidates,
+                            pending_direct_count=0,
+                            unlinked_names=unlinked_names,
+                            target_results=max_results,
+                        )
+                        realloc_q2 = rebalance_discovery_verification_budget(
+                            remaining_requests=eff_policy.remaining_requests(),
+                            remaining_seconds=_remaining_seconds(eff_policy, floor=0.0),
+                            verified_count=len(verified_candidates),
+                            target_results=max_results,
+                            pending_direct_count=0,
+                            pending_unlinked_count=len(unlinked_names),
+                            evidence_quality=ev_quality_q2,
+                            verify_websites=verify_websites,
+                            discovery_requests_spent=disc_spent_total + int(extra_disc_pol.stats().get("actual_requests", 0)),
+                            discovery_soft_requests=soft_disc_cap,
+                            verification_reserve_seconds=verify_reserve_secs,
+                            raw_hits_count=len(raw_hits),
+                            prior_discovery_waves=discovery_waves_run,
+                        )
+                        allocation_trace.append({
+                            "stage": "post_query2",
+                            "evidence_quality": ev_quality_q2,
+                            "verified_count": len(verified_candidates),
+                            "unlinked_pending": len(unlinked_names),
+                            **realloc_q2,
+                        })
+                        if realloc_q2["allow_extra_discovery"] and not realloc_q2["stop_acquisition"]:
+                            epool = ThreadPoolExecutor(max_workers=3)
+                            try:
+                                for fd in [epool.submit(_fetch_dir, d, fetch_pol=extra_disc_pol, require_geo_head=False) for d in extra_info_urls]:
+                                    try:
+                                        res_dir = fd.result(timeout=_remaining_seconds(extra_disc_pol))
+                                        if res_dir is not None:
+                                            inspected_dirs.append(res_dir[0])
+                                            out_ready = _ingest_results(new_entities=res_dir[1])
+                                            if out_ready and verify_websites and vpool is not None:
+                                                ofuts = [
+                                                    vpool.submit(
+                                                        _verify_candidate_homepage,
+                                                        c,
+                                                        geography=geography,
+                                                        industry=expected_ind,
+                                                        policy=eff_policy,
+                                                        allow_educational_institutions=is_edu_vertical,
+                                                    )
+                                                    for c in out_ready[: max(1, max_results - len(verified_candidates) + 2)]
+                                                ]
+                                                for of in as_completed(ofuts, timeout=_remaining_seconds(eff_policy)):
+                                                    eff_policy.check_cancelled_or_expired()
+                                                    try:
+                                                        _accept_verified_candidate(of.result())
+                                                    except (BudgetExhaustedError, Exception):
+                                                        _sync_global_limits()
+                                                    if _targets_satisfied():
+                                                        stop_reason = "targets_satisfied"
+                                                        break
+                                            elif out_ready and not verify_websites:
+                                                verified_candidates.extend(out_ready)
+                                    except CrawlCancelledError:
+                                        raise
+                                    except (BudgetExhaustedError, CrawlTimeoutError, FuturesTimeoutError):
+                                        _sync_global_limits()
+                                    except Exception:
+                                        pass
+                            finally:
+                                epool.shutdown(wait=False, cancel_futures=True)
+
+                    ed_stats = extra_disc_pol.stats()
+                    disc_spent_total += int(ed_stats.get("actual_requests", 0)) + int(ed_stats.get("uncertain_requests", 0))
+
+            if vpool is not None:
+                vpool.shutdown(wait=False, cancel_futures=True)
+
+        # Phase 3: Bounded domain resolution + website verification for remaining unlinked names
         unlinked_resolved = 0
-        if len(verified_candidates) < max_results and not timed_out and _remaining_seconds(eff_policy, floor=0.0) > 2.5:
+        _sync_global_limits()
+        rem_reqs = eff_policy.remaining_requests()
+        if (
+            not _targets_satisfied()
+            and len(verified_candidates) < max_results
+            and not timed_out
+            and not budget_exhausted
+            and (rem_reqs is None or rem_reqs > 0)
+            and _remaining_seconds(eff_policy, floor=0.0) > 2.0
+        ):
             _prio = {
                 "directory_profile_anchor": 0,
                 "directory_heading": 1,
@@ -1421,17 +1965,37 @@ def deep_discover_companies(
                 "company_suffix_pattern": 3,
                 "news_entity_mention": 4,
             }
-            unlinked_names.sort(key=lambda e: _prio.get(str(e.get("extraction_source") or ""), 3))
-            need = min(12, (max_results - len(verified_candidates)) * 2)
-            todo = unlinked_names[:need]
+            unlinked_names.sort(key=lambda e: (0 if str(e.get("extraction_source") or "").startswith("registry:") else 1, _prio.get(str(e.get("extraction_source") or ""), 3)))
+            if rem_reqs is not None and rem_reqs <= 6:
+                filtered_unlinked = [
+                    u for u in unlinked_names
+                    if str(u.get("extraction_source") or "") != "news_entity_mention" or len(u.get("company_name", "").split()) >= 2
+                ]
+                unlinked_pool = filtered_unlinked or unlinked_names
+            else:
+                unlinked_pool = unlinked_names
+            need = min(12, max(1, (max_results - len(verified_candidates)) * 2))
+            todo = unlinked_pool[:need]
             if todo:
+                rem_after_p2 = eff_policy.remaining_requests()
+                target_needed = max(1, min(len(todo), max_results - len(verified_candidates)))
+                if rem_after_p2 is None:
+                    per_cand_cap = 6
+                elif verify_websites:
+                    per_cand_cap = max(2, min(5, int(rem_after_p2) // target_needed)) if int(rem_after_p2) >= 2 else 1
+                else:
+                    per_cand_cap = max(1, min(4, int(rem_after_p2) // target_needed))
+
                 def _resolve_and_verify(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     eff_policy.check_cancelled_or_expired()
+                    cand_pol = eff_policy.child(max_requests=per_cand_cap) if rem_after_p2 is not None else eff_policy
+                    resolve_cap = max(1, per_cand_cap - 1) if (verify_websites and per_cand_cap >= 2) else per_cand_cap
+                    resolve_pol = cand_pol.child(max_requests=resolve_cap) if rem_after_p2 is not None else cand_pol
                     res = resolve_official_domain(
                         entry["company_name"],
-                        policy=eff_policy,
+                        policy=resolve_pol,
                         geography=geography,
-                        run_web_search=_remaining_seconds(eff_policy, floor=0.0) > 2.5,
+                        run_web_search=_remaining_seconds(resolve_pol, floor=0.0) > 2.5,
                         allow_paid_providers=allow_paid_providers,
                         allow_educational_institutions=is_edu_vertical,
                     )
@@ -1454,31 +2018,45 @@ def deep_discover_companies(
                             cand,
                             geography=geography,
                             industry=expected_ind,
-                            policy=eff_policy,
+                            policy=cand_pol,
                             allow_educational_institutions=is_edu_vertical,
                         )
                         if verify_websites
                         else cand
                     )
 
-                rpool = ThreadPoolExecutor(max_workers=4)
+                p3_workers = min(4, max(1, (int(rem_after_p2) // 2) if (rem_after_p2 is not None and int(rem_after_p2) > 0) else 4))
+                rpool = ThreadPoolExecutor(max_workers=p3_workers)
                 try:
                     futs = [rpool.submit(_resolve_and_verify, e) for e in todo]
                     try:
                         for fut in as_completed(futs, timeout=_remaining_seconds(eff_policy)):
                             eff_policy.check_cancelled_or_expired()
-                            vc = fut.result()
-                            if not vc or vc.get("website_reachable") is False or vc.get("is_official_domain") is False:
-                                filtered_out += 1
+                            try:
+                                vc = fut.result()
+                            except CrawlCancelledError:
+                                raise
+                            except BudgetExhaustedError:
+                                _sync_global_limits()
+                                for pf in futs:
+                                    pf.cancel()
                                 continue
-                            if (geography and vc.get("geography_verified") is False) or (expected_ind and vc.get("industry_verified") is False):
+                            except Exception:
+                                continue
+                            if not vc:
                                 filtered_out += 1
                                 continue
                             if vc.get("resolved_domain") not in seen_domains:
-                                seen_domains.add(vc["resolved_domain"])
-                                verified_candidates.append(vc)
-                                unlinked_resolved += 1
-                                if len(verified_candidates) >= max_results:
+                                if vc.get("resolved_domain"):
+                                    seen_domains.add(vc["resolved_domain"])
+                                before_n = len(verified_candidates)
+                                _accept_verified_candidate(vc)
+                                if len(verified_candidates) > before_n:
+                                    unlinked_resolved += 1
+                                if _targets_satisfied():
+                                    stop_reason = "targets_satisfied"
+                                    for pf in futs:
+                                        pf.cancel()
                                     break
                             else:
                                 dup_skipped += 1
@@ -1489,8 +2067,11 @@ def deep_discover_companies(
                     except Exception:
                         pass
                 finally:
+                    for pf in locals().get("futs", []):
+                        pf.cancel()
                     rpool.shutdown(wait=False, cancel_futures=True)
 
+        _sync_global_limits()
         verified_candidates.sort(
             key=lambda c: (
                 bool(c.get("geography_verified") and c.get("industry_verified")),
@@ -1501,16 +2082,11 @@ def deep_discover_companies(
             reverse=True,
         )
         final_list = verified_candidates[:max_results]
-        verified_count = sum(
-            1 for c in final_list
-            if c.get("is_official_domain")
-            and (not geography or c.get("geography_verified") is True)
-            and (not expected_ind or c.get("industry_verified") is True)
-        )
+        verified_count = sum(1 for c in final_list if _is_relevant_verified(c))
         req_min = min(max_results, 3) if max_results >= 3 else max_results
         if len(final_list) >= max_results and verified_count >= max_results:
             status = "complete"
-        elif final_list and verified_count >= max(1, req_min) and not timed_out:
+        elif final_list and verified_count >= max(1, req_min) and not timed_out and not budget_exhausted:
             status = "complete"
         elif final_list:
             status = "partial"
@@ -1519,11 +2095,22 @@ def deep_discover_companies(
 
         stats = eff_policy.stats()
         stats["timed_out"] = timed_out
+        stats["budget_exhausted"] = budget_exhausted
         prov_status = get_search_provider_status()
         paid_cfg = [k for k, v in prov_status.items() if v.get("paid") and v.get("configured")]
-        free_used = [k for k, v in prov_status.items() if not v.get("paid") and int(v.get("calls", 0)) > 0]
-        paid_used = [k for k, v in prov_status.items() if v.get("paid") and int(v.get("calls", 0)) > 0] if allow_paid_providers else []
-        total_search_calls = sum(int(v.get("calls", 0)) for v in prov_status.values())
+        inv_prov = eff_policy.provider_stats()
+        free_used = [k for k, v in inv_prov.items() if not v.get("paid") and int(v.get("calls", 0)) > 0]
+        paid_used = [k for k, v in inv_prov.items() if v.get("paid") and int(v.get("calls", 0)) > 0] if allow_paid_providers else []
+        total_search_calls = sum(int(v.get("calls", 0)) for v in inv_prov.values())
+
+        provider_issues = {
+            k: v.get("last_error")
+            for k, v in inv_prov.items()
+            if v.get("last_error")
+        }
+        for pname, pinfo in prov_status.items():
+            if not pinfo.get("paid") and float(pinfo.get("cooldown_remaining_s") or 0.0) > 0.0 and pname not in provider_issues:
+                provider_issues[pname] = pinfo.get("last_error") or f"cooldown:{pinfo.get('cooldown_remaining_s')}s"
 
         return {
             "query": base_query,
@@ -1533,15 +2120,29 @@ def deep_discover_companies(
             "filtered_out_count": filtered_out,
             "status": status,
             "timed_out": timed_out,
-            "reason": ("Partial verified results returned before deadline" if timed_out and final_list else (None if final_list else "Insufficient verified relevant company candidates discovered")),
+            "budget_exhausted": budget_exhausted,
+            "stop_reason": stop_reason,
+            "reason": (
+                "Partial verified results returned after request budget exhaustion"
+                if budget_exhausted and final_list
+                else (
+                    "Partial verified results returned before deadline"
+                    if timed_out and final_list
+                    else (None if final_list else "Insufficient verified relevant company candidates discovered")
+                )
+            ),
             "quality": {
                 "total_candidates": len(final_list),
                 "verified_geo_industry_count": verified_count,
                 "verified_or_geo_industry_matched": verified_count,
+                "identity_only_count": len(identity_only_candidates),
                 "candidates_with_contacts": sum(1 for c in final_list if c.get("contacts")),
             },
+            "identity_only_candidates": identity_only_candidates[:max_results],
             "diagnostics": {
                 "search_calls_total": total_search_calls,
+                "provider_calls": inv_prov,
+                "provider_issues": provider_issues,
                 "paid_providers_configured": paid_cfg,
                 "paid_providers_used": paid_used,
                 "free_providers_used": free_used,
@@ -1549,8 +2150,15 @@ def deep_discover_companies(
                 "unlinked_names_resolved": unlinked_resolved,
                 "duplicate_candidates_skipped": dup_skipped,
                 "filtered_reasons": filtered_reasons,
+                "budget_allocation": {
+                    "initial": init_alloc,
+                    "discovery_requests_spent": disc_spent_total,
+                    "stop_reason": stop_reason,
+                    "trace": allocation_trace,
+                },
             },
             "metrics": stats,
+            "accounting": stats,
         }
     finally:
         if owns_pool and eff_policy.connection_pool is not None:
@@ -1636,17 +2244,31 @@ def discover_similar_companies(
     max_results: int = 5,
     timeout_seconds: float = 25.0,
     policy: Optional[NetworkPolicy] = None,
+    budget: Optional[Any] = None,
+    max_requests: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Bounded parallel competitor & similar-company discovery (default 25s shared deadline).
     Extracts seed product/industry/customer context, discovers vertical comparison articles
     and news entities concurrently, verifies official websites with topical overlap,
-    and safely returns partial verified results on timeout.
+    and safely returns partial verified results on timeout/budget exhaustion.
     """
-    eff_policy, owns_pool = _prepare_bounded_policy(policy, timeout_seconds=timeout_seconds, connect_timeout=4.0, read_timeout=5.0)
+    eff_policy, owns_pool = _prepare_bounded_policy(
+        policy,
+        timeout_seconds=timeout_seconds,
+        connect_timeout=4.0,
+        read_timeout=5.0,
+        budget=budget,
+        max_requests=max_requests,
+    )
     timed_out = False
+    budget_exhausted = False
     try:
-        ctx = _extract_seed_context(domain_or_profile, policy=eff_policy)
+        try:
+            ctx = _extract_seed_context(domain_or_profile, policy=eff_policy)
+        except BudgetExhaustedError:
+            budget_exhausted = True
+            ctx = {"seed_domain": str(domain_or_profile), "description": "", "industry": "", "geography": "", "offerings": []}
         seed_dom = ctx["seed_domain"]
         blob = f"{ctx.get('industry', '')} {ctx.get('description', '')} {' '.join(ctx.get('offerings', []))}".lower()
 
@@ -1671,23 +2293,33 @@ def discover_similar_companies(
 
         # Phase 1: Run category discovery feeds concurrently (News RSS + Bing)
         raw_items: List[Dict[str, str]] = []
-        with ThreadPoolExecutor(max_workers=6) as spoll:
-            futs = []
-            for q in queries[:3]:
-                futs.append(spoll.submit(search_bing_news_rss, q, max_results=6, policy=eff_policy))
-                futs.append(spoll.submit(search_google_news_rss, q, max_results=6, policy=eff_policy))
-                futs.append(spoll.submit(search_bing, q, max_results=5, policy=eff_policy))
-            try:
-                for fut in as_completed(futs, timeout=min(8.0, _remaining_seconds(eff_policy))):
-                    eff_policy.check_cancelled_or_expired()
-                    try:
-                        raw_items.extend(fut.result() or [])
-                    except CrawlCancelledError:
-                        raise
-                    except Exception:
-                        continue
-            except (CrawlTimeoutError, FuturesTimeoutError):
-                timed_out = True
+        rem_reqs = eff_policy.remaining_requests()
+        if not budget_exhausted and (rem_reqs is None or rem_reqs > 0):
+            with ThreadPoolExecutor(max_workers=6) as spoll:
+                futs = []
+                for q in queries[:3]:
+                    futs.append(spoll.submit(search_bing_news_rss, q, max_results=6, policy=eff_policy))
+                    futs.append(spoll.submit(search_google_news_rss, q, max_results=6, policy=eff_policy))
+                    futs.append(spoll.submit(search_bing, q, max_results=5, policy=eff_policy))
+                try:
+                    for fut in as_completed(futs, timeout=min(8.0, _remaining_seconds(eff_policy))):
+                        eff_policy.check_cancelled_or_expired()
+                        try:
+                            raw_items.extend(fut.result() or [])
+                        except CrawlCancelledError:
+                            raise
+                        except BudgetExhaustedError:
+                            budget_exhausted = True
+                            for pf in futs:
+                                pf.cancel()
+                            continue
+                        except Exception:
+                            continue
+                except (CrawlTimeoutError, FuturesTimeoutError):
+                    timed_out = True
+                finally:
+                    for pf in futs:
+                        pf.cancel()
 
         # Phase 2: Inspect up to 2 comparison/tool-listicle articles concurrently for verified vendor outbound URLs
         article_urls: List[str] = []
@@ -1704,7 +2336,8 @@ def discover_similar_companies(
                     break
 
         extracted_article_links: List[Dict[str, Any]] = []
-        if article_urls and not timed_out and _remaining_seconds(eff_policy, floor=0.0) > 2.0:
+        rem_reqs = eff_policy.remaining_requests()
+        if article_urls and not timed_out and not budget_exhausted and (rem_reqs is None or rem_reqs > 0) and _remaining_seconds(eff_policy, floor=0.0) > 2.0:
             def _scan_article(au: str) -> List[Dict[str, Any]]:
                 eff_policy.check_cancelled_or_expired()
                 resp = fetch_url_bytes(au, policy=eff_policy, check_robots=False, raise_for_status=False)
@@ -1719,10 +2352,15 @@ def discover_similar_companies(
                         extracted_article_links.extend(fut.result() or [])
                 except CrawlCancelledError:
                     raise
+                except BudgetExhaustedError:
+                    budget_exhausted = True
                 except (CrawlTimeoutError, FuturesTimeoutError):
                     timed_out = True
                 except Exception:
                     pass
+                finally:
+                    for pf in afuts:
+                        pf.cancel()
 
         # Pre-filter & deduplicate candidate vendors by apex host before verification
         candidates_to_verify: Dict[str, Dict[str, str]] = {}  # host_or_name -> {name, url, source_url}
@@ -1819,7 +2457,8 @@ def discover_similar_companies(
 
         resolved_list: List[Dict[str, Any]] = []
         resolved_hosts: Set[str] = set()
-        if ordered_cands and _remaining_seconds(eff_policy, floor=0.0) > 0.5:
+        rem_reqs = eff_policy.remaining_requests()
+        if ordered_cands and not budget_exhausted and (rem_reqs is None or rem_reqs > 0) and _remaining_seconds(eff_policy, floor=0.0) > 0.5:
             vpool = ThreadPoolExecutor(max_workers=6)
             try:
                 futs = [vpool.submit(_verify_one_competitor, c) for c in ordered_cands]
@@ -1830,6 +2469,11 @@ def discover_similar_companies(
                             vc = fut.result()
                         except CrawlCancelledError:
                             raise
+                        except BudgetExhaustedError:
+                            budget_exhausted = True
+                            for pf in futs:
+                                pf.cancel()
+                            continue
                         except Exception:
                             continue
                         if vc and vc.get("resolved_domain") not in resolved_hosts:
@@ -1840,12 +2484,15 @@ def discover_similar_companies(
                 except (CrawlTimeoutError, FuturesTimeoutError):
                     timed_out = True
             finally:
+                for pf in locals().get("futs", []):
+                    pf.cancel()
                 vpool.shutdown(wait=False, cancel_futures=True)
 
         resolved_list.sort(key=lambda c: c.get("similarity_score", 0.0), reverse=True)
         final = resolved_list[:max_results]
         stats = eff_policy.stats()
         stats["timed_out"] = timed_out
+        stats["budget_exhausted"] = budget_exhausted
         return {
             "seed_domain": seed_dom,
             "seed_context": {"description": ctx.get("description", "")[:220], "core_terms": core_terms},
@@ -1853,11 +2500,13 @@ def discover_similar_companies(
             "queries_executed": queries,
             "articles_inspected": article_urls[:2],
             "candidates": final,
-            "status": "complete" if (len(final) >= min(max_results, 2) and not timed_out) else ("partial" if final else "failed"),
+            "status": "complete" if (len(final) >= min(max_results, 2) and not timed_out and not budget_exhausted) else ("partial" if final else "failed"),
             "timed_out": timed_out,
-            "reason": ("Partial verified competitors returned before deadline" if timed_out and final else (None if final else "No verified domain-relevant competitors found")),
+            "budget_exhausted": budget_exhausted,
+            "reason": ("Partial verified competitors returned after request budget exhaustion" if budget_exhausted and final else ("Partial verified competitors returned before deadline" if timed_out and final else (None if final else "No verified domain-relevant competitors found"))),
             "quality": {"total_candidates": len(final), "verified_competitors": len(final)},
             "metrics": stats,
+            "accounting": stats,
         }
     finally:
         if owns_pool and eff_policy.connection_pool is not None:

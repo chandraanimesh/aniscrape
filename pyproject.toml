@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aniscrape"
-version = "2.7.4"
+version = "2.7.6"
 description = "Industrial-grade Zero-API live web crawler, deep content extractor & RAG scheduler"
 readme = "README.md"
 requires-python = ">=3.9"

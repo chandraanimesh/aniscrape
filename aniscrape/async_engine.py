@@ -11,6 +11,7 @@ import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
 from network_security import (
+    BudgetExhaustedError,
     CrawlCancelledError,
     CrawlHTTPError,
     CrawlTimeoutError,
@@ -242,7 +243,6 @@ async def _async_single_exchange(
                 resp_headers[hk.strip().lower()] = hv.strip()
 
         budget = policy.ensure_budget()
-        policy.record_request(from_cache=False)
         conn_hdr = resp_headers.get("connection", "").lower()
         te_hdr = resp_headers.get("transfer-encoding", "").lower()
         cl_hdr = resp_headers.get("content-length")
@@ -375,6 +375,23 @@ async def async_fetch_url_bytes(
     """Native asyncio SSRF-safe, IP-pinned HTTP(S) fetch with connection pooling, TTL cache, and cancellation."""
     eff_policy = policy or NetworkPolicy()
     eff_policy.check_cancelled_or_expired()
+    if eff_policy.transport is not None:
+        eff_policy.reserve_request(1)
+        try:
+            res_t = eff_policy.transport(
+                url,
+                policy=eff_policy,
+                method="GET",
+                headers=headers,
+                data=None,
+                check_robots=eff_policy.respect_robots,
+                raise_for_status=raise_for_status,
+            )
+            eff_policy.settle_request(1, outcome="actual")
+            return res_t
+        except BaseException:
+            eff_policy.settle_request(1, outcome="uncertain")
+            raise
     current_url = url.strip()
     req_headers = dict(headers or {})
     if if_none_match:
@@ -411,9 +428,22 @@ async def async_fetch_url_bytes(
         eff_policy.check_cancelled_or_expired()
         parsed, ips = validate_url_and_resolve(current_url, policy=eff_policy, resolve_dns=True)
         pinned_ip = ips[0]
-        status, resp_headers, body_bytes, raw_bytes = await _async_single_exchange(
-            current_url, pinned_ip, parsed, req_headers, eff_policy, async_pool=async_pool
-        )
+        eff_policy.reserve_request(1)
+        settled = False
+        try:
+            status, resp_headers, body_bytes, raw_bytes = await _async_single_exchange(
+                current_url, pinned_ip, parsed, req_headers, eff_policy, async_pool=async_pool
+            )
+            eff_policy.settle_request(1, outcome="actual")
+            settled = True
+        except ResponseLimitError:
+            if not settled:
+                eff_policy.settle_request(1, outcome="actual")
+            raise
+        except BaseException:
+            if not settled:
+                eff_policy.settle_request(1, outcome="uncertain")
+            raise
         if status in REDIRECT_STATUSES and "location" in resp_headers:
             redirects += 1
             if redirects > eff_policy.max_redirects:
@@ -482,6 +512,8 @@ async def async_crawl_urls(
                 return item
             except CrawlCancelledError:
                 raise
+            except BudgetExhaustedError as exc:
+                return {"url": u, "ok": False, "budget_rejected": True, "error": f"{type(exc).__name__}: {exc}"}
             except Exception as exc:
                 return {"url": u, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
 

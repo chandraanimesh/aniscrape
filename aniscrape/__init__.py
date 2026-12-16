@@ -11,6 +11,7 @@ from agentic_site import (
     scan_site,
     validate_agent_pack,
 )
+from aniscrape.onboarding import OnboardingStore, PreviewSession
 from aniscrape.agentic_browser import (
     AgenticBrowserRunner,
     BrowserAction,
@@ -194,7 +195,7 @@ from search_engine import (
 )
 from unified_retriever import extract_micro_highlights, live_web_research, unified_1hop_retrieve
 
-__version__ = "2.7.4"
+__version__ = "2.7.6"
 
 __all__ = [
     "AdaptiveDomainLimiter",
@@ -237,6 +238,8 @@ __all__ = [
     "ResearchEngine",
     "ResearchEvidence",
     "ResearchJobResult",
+    "OnboardingStore",
+    "PreviewSession",
     "ResearchMode",
     "ResponseLimitError",
     "RobotsCache",

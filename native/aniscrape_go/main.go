@@ -7,12 +7,14 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"io"
 	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -40,6 +42,7 @@ type FetchResult struct {
 	Bytes            int64             `json:"bytes,omitempty"`
 	BodyLen          int64             `json:"body_len,omitempty"`
 	OK               bool              `json:"ok"`
+	BudgetRejected   bool              `json:"budget_rejected,omitempty"`
 	Error            string            `json:"error,omitempty"`
 	rawBody          []byte
 }
@@ -78,7 +81,21 @@ func newSharedClient() (*http.Client, *http.Transport) {
 	return client, tr
 }
 
-func runTask(ctx context.Context, client *http.Client, t FetchTask) FetchResult {
+func runTask(ctx context.Context, client *http.Client, t FetchTask, maxReqs int64, usedReqs *atomic.Int64) FetchResult {
+	if ctx.Err() != nil {
+		return FetchResult{ID: t.ID, URL: t.URL, OK: false, Error: ctx.Err().Error()}
+	}
+	if maxReqs >= 0 {
+		for {
+			cur := usedReqs.Load()
+			if cur >= maxReqs {
+				return FetchResult{ID: t.ID, URL: t.URL, OK: false, BudgetRejected: true, Error: "BudgetExhaustedError: Go native physical request limit exceeded"}
+			}
+			if usedReqs.CompareAndSwap(cur, cur+1) {
+				break
+			}
+		}
+	}
 	timeout := time.Duration(t.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -104,7 +121,7 @@ func runTask(ctx context.Context, client *http.Client, t FetchTask) FetchResult 
 		return FetchResult{ID: t.ID, URL: t.URL, OK: false, Error: err.Error()}
 	}
 	if int64(len(body)) > t.MaxBytes {
-		return FetchResult{ID: t.ID, URL: t.URL, OK: false, Error: "ResponseLimitError"}
+		return FetchResult{ID: t.ID, URL: t.URL, StatusCode: resp.StatusCode, OK: false, Error: "ResponseLimitError"}
 	}
 	sum := sha256.Sum256(body)
 	redirLoc := ""
@@ -141,6 +158,10 @@ func runTask(ctx context.Context, client *http.Client, t FetchTask) FetchResult 
 }
 
 func main() {
+	maxRequests := flag.Int64("max-requests", -1, "Optional atomic physical request cap (-1 = unlimited)")
+	deadlineMS := flag.Int64("deadline-ms", 0, "Optional batch deadline in milliseconds (0 = none)")
+	flag.Parse()
+
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	var tasks []FetchTask
@@ -154,9 +175,17 @@ func main() {
 			tasks = append(tasks, t)
 		}
 	}
+	rootCtx := context.Background()
+	var cancel context.CancelFunc = func() {}
+	if *deadlineMS > 0 {
+		rootCtx, cancel = context.WithTimeout(rootCtx, time.Duration(*deadlineMS)*time.Millisecond)
+	}
+	defer cancel()
+
 	client, tr := newSharedClient()
 	defer tr.CloseIdleConnections()
 	sem := make(chan struct{}, 32)
+	var usedReqs atomic.Int64
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	enc := json.NewEncoder(os.Stdout)
@@ -167,7 +196,7 @@ func main() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			res := runTask(context.Background(), client, task)
+			res := runTask(rootCtx, client, task, *maxRequests, &usedReqs)
 			mu.Lock()
 			_ = enc.Encode(res)
 			if res.BodyLen > 0 && len(res.rawBody) > 0 {

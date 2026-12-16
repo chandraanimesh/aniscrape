@@ -15,7 +15,9 @@ from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from aniscrape.async_engine import GlobalConcurrencyScheduler, async_crawl_urls, async_fetch_url_bytes
 from network_security import (
+    BudgetExhaustedError,
     CrawlCancelledError,
+    CrawlTimeoutError,
     FetchResponse,
     NetworkPolicy,
     NetworkSecurityError,
@@ -99,34 +101,78 @@ class GoNetworkingBackend:
         eff_policy.check_cancelled_or_expired()
 
         results: Dict[int, Dict[str, Any]] = {}
-        pending: Dict[int, str] = {i: u for i, u in enumerate(urls)}
+        pending: Dict[int, str] = {}
+        for i, u in enumerate(urls):
+            if eff_policy.response_cache is not None:
+                cached = eff_policy.response_cache.get(u.strip())
+                if cached is not None:
+                    eff_policy.record_request(from_cache=True)
+                    item_c: Dict[str, Any] = {
+                        "url": u,
+                        "final_url": cached.final_url,
+                        "status_code": cached.status_code,
+                        "content_hash": cached.content_hash,
+                        "bytes": len(cached.body),
+                        "from_cache": True,
+                        "ok": 200 <= int(cached.status_code) < 300,
+                    }
+                    if include_body:
+                        item_c["body"] = cached.body
+                        item_c["headers"] = dict(cached.headers)
+                        item_c["content_type"] = cached.content_type
+                    results[i] = item_c
+                    continue
+            pending[i] = u
 
         for hop in range(max(0, int(eff_policy.max_redirects)) + 1):
             if not pending:
                 break
             eff_policy.check_cancelled_or_expired()
             validated_tasks: List[Dict[str, Any]] = []
-            for idx, target_u in pending.items():
+            reserved_in_batch: set[int] = set()
+            for idx, target_u in sorted(pending.items()):
                 try:
                     parsed, resolved_ips = validate_url_and_resolve(
                         target_u, policy=eff_policy, resolve_dns=True
                     )
+                    eff_policy.reserve_request(1)
+                    reserved_in_batch.add(idx)
                     norm_url = urllib.parse.urlunsplit(parsed)
                     pinned_ip = resolved_ips[0] if resolved_ips else (parsed.hostname or "")
+                    task_timeout_s = eff_policy.effective_timeout(eff_policy.read_timeout)
                     validated_tasks.append({
                         "id": idx,
                         "url": norm_url,
                         "pinned_ip": pinned_ip,
                         "sni_host": parsed.hostname or "",
-                        "timeout_ms": int(max(100.0, eff_policy.read_timeout * 1000)),
+                        "timeout_ms": int(max(100.0, task_timeout_s * 1000)),
                         "max_bytes": int(eff_policy.max_response_bytes),
                         "max_redirects": int(eff_policy.max_redirects),
                         "user_agent": eff_policy.user_agent,
                         "include_body": bool(include_body),
                     })
                 except CrawlCancelledError:
+                    if idx in reserved_in_batch:
+                        reserved_in_batch.discard(idx)
+                        eff_policy.settle_request(1, outcome="release")
+                    if reserved_in_batch:
+                        eff_policy.settle_request(len(reserved_in_batch), outcome="release")
+                        reserved_in_batch.clear()
                     raise
+                except (BudgetExhaustedError, CrawlTimeoutError) as exc:
+                    if idx in reserved_in_batch:
+                        reserved_in_batch.discard(idx)
+                        eff_policy.settle_request(1, outcome="release")
+                    results[idx] = {
+                        "url": urls[idx],
+                        "ok": False,
+                        "budget_rejected": isinstance(exc, BudgetExhaustedError),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
                 except Exception as exc:
+                    if idx in reserved_in_batch:
+                        reserved_in_batch.discard(idx)
+                        eff_policy.settle_request(1, outcome="release")
                     results[idx] = {"url": urls[idx], "ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
             if not validated_tasks:
@@ -134,8 +180,14 @@ class GoNetworkingBackend:
 
             payload = ("\n".join(json.dumps(t) for t in validated_tasks) + "\n").encode("utf-8")
             stream_limit = max(1_048_576, int(eff_policy.max_response_bytes) + 65_536)
+            timeout_s = eff_policy.effective_timeout(max(2.0, eff_policy.connect_timeout + eff_policy.read_timeout + 15.0))
+            deadline_ms = int(max(100.0, timeout_s * 1000))
             proc = await asyncio.create_subprocess_exec(
                 self._binary_path,
+                "-max-requests",
+                str(len(validated_tasks)),
+                "-deadline-ms",
+                str(deadline_ms),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -147,8 +199,6 @@ class GoNetworkingBackend:
                 proc.stdin.write(payload)
                 await proc.stdin.drain()
                 proc.stdin.close()
-
-                timeout_s = max(2.0, eff_policy.connect_timeout + eff_policy.read_timeout + 15.0)
 
                 async def _read_stream() -> None:
                     assert proc.stdout is not None
@@ -177,6 +227,14 @@ class GoNetworkingBackend:
                         idx = int(item.get("id", -1))
                         if idx < 0:
                             continue
+                        if idx in reserved_in_batch:
+                            reserved_in_batch.discard(idx)
+                            if item.get("budget_rejected"):
+                                eff_policy.settle_request(1, outcome="rejected")
+                            elif int(item.get("status_code", 0) or 0) > 0:
+                                eff_policy.settle_request(1, outcome="actual")
+                            else:
+                                eff_policy.settle_request(1, outcome="uncertain")
                         redir = item.pop("redirect_location", "") or ""
                         status = int(item.get("status_code", 0) or 0)
                         if 300 <= status < 400 and redir:
@@ -192,6 +250,25 @@ class GoNetworkingBackend:
                                 next_pending[idx] = urllib.parse.urljoin(base_u, redir)
                         else:
                             item["url"] = urls[idx]
+                            if (
+                                eff_policy.response_cache is not None
+                                and include_body
+                                and 200 <= status < 300
+                            ):
+                                body_b = item.get("body") or b""
+                                eff_policy.response_cache.set(
+                                    urls[idx].strip(),
+                                    FetchResponse(
+                                        body=body_b,
+                                        final_url=item.get("final_url") or urls[idx],
+                                        status_code=status,
+                                        headers=dict(item.get("headers") or {}),
+                                        content_type=ctype,
+                                        content_hash=item.get("content_hash") or hashlib.sha256(body_b).hexdigest(),
+                                        redirects_followed=hop,
+                                        raw_bytes=int(item.get("bytes", len(body_b)) or 0),
+                                    ),
+                                )
                             results[idx] = item
 
                 await asyncio.wait_for(_read_stream(), timeout=timeout_s)
@@ -202,6 +279,10 @@ class GoNetworkingBackend:
                     proc.kill()
                     await proc.wait()
                 raise
+            finally:
+                if reserved_in_batch:
+                    eff_policy.settle_request(len(reserved_in_batch), outcome="uncertain")
+                    reserved_in_batch.clear()
 
             if proc.returncode != 0:
                 err_txt = stderr_b.decode("utf-8", errors="replace").strip()

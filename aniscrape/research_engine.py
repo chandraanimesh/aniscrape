@@ -343,7 +343,13 @@ class ResearchEngine:
         from aniscrape.discovery import deep_discover_companies
 
         eff_budget = budget or ResearchBudget(max_requests=max(30, max_results * 3), max_research_hops=2)
-        res_dict = deep_discover_companies(goal=query, max_results=max_results, policy=self.policy)
+        res_dict = deep_discover_companies(
+            goal=query,
+            max_results=max_results,
+            policy=self.policy,
+            budget=eff_budget,
+            allow_paid_providers=(provider_policy in (ProviderPolicy.HYBRID, ProviderPolicy.EXTERNAL_ONLY)),
+        )
         candidates = list(res_dict.get("candidates", []))
         fallback_used = False
 
