@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import hmac
 import html as html_lib
 import io
 import ipaddress
@@ -1766,8 +1767,8 @@ def _scan_and_build_outcome(
             policy=eff_policy,
             robots_cache=robots_cache,
             check_robots=eff_policy.respect_robots,
-            if_none_match=prev_etags.get(normalized_url.rstrip("/")),
-            if_modified_since=prev_lms.get(normalized_url.rstrip("/")),
+            if_none_match=prev_etags.get(normalized_url.rstrip("/")) if prev_pages_map else None,
+            if_modified_since=prev_lms.get(normalized_url.rstrip("/")) if prev_pages_map else None,
         )
         fut_llms = boot_pool.submit(
             _parse_llms_txt_hints,
@@ -1856,8 +1857,33 @@ def _scan_and_build_outcome(
                 "services": [], "pricing_facts": [], "leadership": [], "social_links": [],
                 "forms": [], "structured_data": [],
             }
+        else:
+            # Conditional 304 without a local page snapshot: refetch unconditionally once.
+            home_resp = _fetch_response(
+                normalized_url,
+                timeout=timeout,
+                max_bytes=eff_policy.max_response_bytes,
+                allow_private=allow_private,
+                diag_out=home_diag,
+                policy=eff_policy,
+                robots_cache=robots_cache,
+                check_robots=eff_policy.respect_robots,
+            )
 
     if not home_from_304:
+        if not home_resp or not home_resp.body:
+            reason = home_diag.get("reason", "no response")
+            return CrawlOutcome(
+                status="failed",
+                root_url=normalized_url,
+                pages_discovered=1,
+                pages_fetched=0,
+                pages_failed=1,
+                total_bytes_downloaded=budget.used_bytes,
+                elapsed_ms=int((time.perf_counter() - t_start) * 1000),
+                warnings=["homepage_fetch_failed"],
+                error=f"Could not read {normalized_url} ({reason}). Site may block non-browser bots or require JS rendering.",
+            )
         parsed_home = _parse_html_snapshot(home_resp.body, home_resp.final_url, home_resp.content_type.lower(), home_resp)
         if not parsed_home:
             return CrawlOutcome(
@@ -2031,8 +2057,8 @@ def _scan_and_build_outcome(
                         policy=eff_policy,
                         robots_cache=robots_cache,
                         check_robots=eff_policy.respect_robots,
-                        if_none_match=prev_etags.get(url.rstrip("/")),
-                        if_modified_since=prev_lms.get(url.rstrip("/")),
+                        if_none_match=prev_etags.get(url.rstrip("/")) if url.rstrip("/") in prev_pages_map else None,
+                        if_modified_since=prev_lms.get(url.rstrip("/")) if url.rstrip("/") in prev_pages_map else None,
                     ): (url, depth)
                     for url, depth in batch_targets
                 }
@@ -3132,9 +3158,10 @@ def save_agent_pack(
     pages_dir = target_dir / "pages"
     pages_dir.mkdir(exist_ok=True)
 
-    (target_dir / "manifest.json").write_text(
-        json.dumps(pack.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    manifest_path = target_dir / "manifest.json"
+    tmp_manifest = target_dir / f".manifest.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    tmp_manifest.write_text(json.dumps(pack.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_manifest, manifest_path)
     (target_dir / "llms.txt").write_text(render_llms_txt(pack, base_url), encoding="utf-8")
     (target_dir / "AGENTS.md").write_text(render_agents_md(pack, base_url), encoding="utf-8")
     agent_doc = build_agent_json(pack, base_url)
@@ -3243,6 +3270,310 @@ def sync_pack_to_rag(
     result["bundle_path"] = str(bundle_path)
     result["pages_synced"] = len(pack.pages)
     return result
+
+
+_RESYNC_LOCKS_GUARD = threading.Lock()
+_RESYNC_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_resync_lock(handle: str) -> threading.Lock:
+    key = sanitize_handle(handle)
+    with _RESYNC_LOCKS_GUARD:
+        lk = _RESYNC_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _RESYNC_LOCKS[key] = lk
+        return lk
+
+
+def _build_pack_snapshot(pack: AgentPack) -> Dict[str, Any]:
+    """Build a monitoring snapshot dict directly from an existing AgentPack."""
+    from aniscrape.lead_intel import normalize_domain
+
+    return {
+        "canonical_domain": normalize_domain(pack.website or pack.canonical_url),
+        "pages": {p.source_url: p.version for p in pack.pages if p.source_url},
+        "etags": {p.source_url: p.etag for p in pack.pages if p.source_url and p.etag},
+        "last_modified": {p.source_url: p.last_modified for p in pack.pages if p.source_url and p.last_modified},
+        "pricing_summary": list(pack.pricing_facts),
+        "contacts": list(pack.contacts),
+        "leadership": list(pack.leadership),
+        "offerings": list(pack.offerings),
+        "form_actions": [f.get("action_url", "") for f in pack.forms if isinstance(f, dict) and f.get("action_url")],
+    }
+
+
+def _send_signed_webhook(
+    webhook_url: str,
+    payload: Dict[str, Any],
+    *,
+    allow_private: bool = False,
+    webhook_secret: Optional[str] = None,
+    timeout: float = 5.0,
+) -> Dict[str, Any]:
+    """Deliver an outbound signed JSON webhook notification with SSRF & redirect protection."""
+    clean_url = (webhook_url or "").strip()
+    if not clean_url:
+        return {"success": False, "error": "Empty webhook URL"}
+    if not is_safe_url(clean_url, allow_private=allow_private):
+        return {"success": False, "error": f"Unsafe or blocked webhook URL: {clean_url}"}
+
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "X-Aniscrape-Event": str(payload.get("event", "site.changed")),
+    }
+    if webhook_secret:
+        sig = "sha256=" + hmac.new(webhook_secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+        headers["X-Aniscrape-Signature"] = sig
+
+    pol = NetworkPolicy(
+        allow_private_targets=bool(allow_private),
+        max_redirects=0,
+        respect_robots=False,
+        connect_timeout=float(timeout),
+        read_timeout=float(timeout),
+        max_retries=1,
+    )
+    try:
+        resp = fetch_url_bytes(
+            clean_url,
+            policy=pol,
+            method="POST",
+            headers=headers,
+            data=body_bytes,
+            check_robots=False,
+            raise_for_status=True,
+        )
+        return {"success": True, "status_code": resp.status_code, "url": clean_url}
+    except Exception as exc:
+        return {"success": False, "error": sanitize_text(f"{type(exc).__name__}: {exc}"), "url": clean_url}
+
+
+def _verify_webhook_auth(headers: Any, raw_body: bytes, secret: Optional[str]) -> bool:
+    """Verify inbound HMAC-SHA256 signature or Bearer token when a webhook secret is configured."""
+    if not secret:
+        return True
+    expected_sig = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    sig_hdr = (headers.get("X-Aniscrape-Signature") or headers.get("X-Hub-Signature-256") or "").strip()
+    if sig_hdr and hmac.compare_digest(sig_hdr.lower(), expected_sig.lower()):
+        return True
+    auth_hdr = (headers.get("Authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        token = auth_hdr[7:].strip()
+        if token and hmac.compare_digest(token, secret):
+            return True
+    return False
+
+
+def resync_agent_pack(
+    pack: AgentPack,
+    *,
+    pack_dir: Optional[Path] = None,
+    base_url: str = "http://127.0.0.1:8088",
+    allow_private: bool = False,
+    max_pages: Optional[int] = None,
+    force: bool = False,
+    sync_rag: bool = False,
+    webhook_url: Optional[str] = None,
+    webhook_secret: Optional[str] = None,
+    bridge_cls: Optional[Any] = None,
+    registry: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Re-crawl a pack's website with conditional HTTP headers (ETag/Last-Modified),
+    detect changes via compare_snapshots, refresh the AgentPack & disk artifacts,
+    and optionally sync to RagBridge and emit a signed webhook notification.
+    """
+    from aniscrape.lead_intel import build_company_profile
+    from aniscrape.monitoring import compare_snapshots, update_agent_pack_incrementally
+
+    target_url = (pack.website or pack.canonical_url or "").strip()
+    if not target_url:
+        return {"ok": False, "handle": pack.handle, "changed": False, "error": "Pack has no website URL"}
+
+    lock = _get_resync_lock(pack.handle)
+    with lock:
+        prev_snapshot = _build_pack_snapshot(pack)
+        prev_pages_map = {p.source_url: p for p in pack.pages if p.source_url}
+        eff_max_pages = max(1, int(max_pages)) if max_pages is not None else max(5, len(pack.pages) or 10)
+        pol = NetworkPolicy(allow_private_targets=bool(allow_private))
+
+        outcome = crawl_site(
+            target_url,
+            max_pages=eff_max_pages,
+            network_policy=pol,
+            previous_etags=prev_snapshot["etags"],
+            previous_last_modified=prev_snapshot["last_modified"],
+            previous_pages=prev_pages_map,
+            bypass_cache=True,
+        )
+        if outcome.status == "failed":
+            return {
+                "ok": False,
+                "handle": pack.handle,
+                "website": target_url,
+                "changed": False,
+                "error": outcome.error or "Recrawl failed",
+                "warnings": list(outcome.warnings),
+            }
+
+        curr_by_norm = {p.source_url.rstrip("/"): p for p in outcome.pages if p.source_url}
+        prev_by_norm = {p.source_url.rstrip("/"): p for p in pack.pages if p.source_url}
+
+        changed_pages = [
+            p for norm_u, p in curr_by_norm.items()
+            if norm_u not in prev_by_norm or p.version != prev_by_norm[norm_u].version
+        ]
+        removed_urls = (
+            [p.source_url for norm_u, p in prev_by_norm.items() if norm_u not in curr_by_norm]
+            if outcome.status == "complete"
+            else []
+        )
+
+        profile = build_company_profile(outcome) if outcome.pages else None
+        events = compare_snapshots(prev_snapshot, profile, outcome.pages) if profile else []
+        changed = bool(events or changed_pages or removed_urls)
+
+        rag_sync_res: Optional[Dict[str, Any]] = None
+        webhook_res: Optional[Dict[str, Any]] = None
+
+        if changed or force:
+            update_agent_pack_incrementally(pack, changed_pages, removed_urls=removed_urls)
+            if pack_dir is not None:
+                save_agent_pack(pack, Path(pack_dir), base_url=base_url)
+            if registry is not None:
+                registry.register(pack, Path(pack_dir) if pack_dir is not None else None)
+
+            if sync_rag:
+                if pack_dir is None:
+                    rag_sync_res = {"success": False, "error": "No pack directory configured for RAG sync"}
+                else:
+                    try:
+                        rag_sync_res = sync_pack_to_rag(
+                            pack, Path(pack_dir), base_url=base_url, bridge_cls=bridge_cls
+                        )
+                    except Exception as exc:
+                        rag_sync_res = {"success": False, "error": sanitize_text(str(exc))}
+
+            if webhook_url:
+                hook_payload = {
+                    "event": "site.changed" if changed else "site.resynced",
+                    "handle": pack.handle,
+                    "website": target_url,
+                    "scanned_at": pack.scanned_at,
+                    "changed_pages": len(changed_pages),
+                    "removed_pages": len(removed_urls),
+                    "events": [e.to_dict() for e in events],
+                    "rag_sync": rag_sync_res,
+                }
+                webhook_res = _send_signed_webhook(
+                    webhook_url,
+                    hook_payload,
+                    allow_private=bool(allow_private),
+                    webhook_secret=webhook_secret,
+                )
+
+        return {
+            "ok": True,
+            "handle": pack.handle,
+            "website": target_url,
+            "changed": changed,
+            "forced": bool(force),
+            "events": [e.to_dict() for e in events],
+            "changed_pages": len(changed_pages),
+            "removed_pages": len(removed_urls),
+            "pages_indexed": len(pack.pages),
+            "scanned_at": pack.scanned_at,
+            "warnings": list(outcome.warnings),
+            "rag_sync": rag_sync_res,
+            "webhook_delivery": webhook_res,
+        }
+
+
+class AutoResyncScheduler:
+    """Periodic background scheduler that monitors registered AgentPacks and auto-resyncs on change."""
+
+    def __init__(
+        self,
+        registry: Any,
+        *,
+        interval_seconds: float,
+        base_url: str = "http://127.0.0.1:8088",
+        allow_private: bool = False,
+        sync_rag: bool = False,
+        webhook_url: Optional[str] = None,
+        webhook_secret: Optional[str] = None,
+        bridge_cls: Optional[Any] = None,
+    ) -> None:
+        self.registry = registry
+        self.interval_seconds = max(0.05, float(interval_seconds))
+        self.base_url = base_url
+        self.allow_private = bool(allow_private)
+        self.sync_rag = bool(sync_rag)
+        self.webhook_url = webhook_url
+        self.webhook_secret = webhook_secret
+        self.bridge_cls = bridge_cls
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._history_lock = threading.Lock()
+        self._recent_runs: List[Dict[str, Any]] = []
+
+    def run_cycle(self) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for p in self.registry.all_packs():
+            if self._stop_event.is_set():
+                break
+            entry = self.registry.get(p.handle)
+            target_pack = entry[0] if entry else p
+            target_dir = entry[2] if entry else None
+            try:
+                res = resync_agent_pack(
+                    target_pack,
+                    pack_dir=target_dir,
+                    base_url=self.base_url,
+                    allow_private=self.allow_private,
+                    sync_rag=self.sync_rag,
+                    webhook_url=self.webhook_url,
+                    webhook_secret=self.webhook_secret,
+                    bridge_cls=self.bridge_cls,
+                    registry=self.registry,
+                )
+            except Exception as exc:
+                res = {"ok": False, "handle": target_pack.handle, "changed": False, "error": sanitize_text(str(exc))}
+            results.append(res)
+            with self._history_lock:
+                self._recent_runs.append(res)
+                if len(self._recent_runs) > 50:
+                    self._recent_runs = self._recent_runs[-50:]
+        return results
+
+    def _loop(self) -> None:
+        while not self._stop_event.wait(self.interval_seconds):
+            self.run_cycle()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._loop, name="aniscrape-auto-resync", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def status(self) -> Dict[str, Any]:
+        with self._history_lock:
+            runs = list(self._recent_runs)
+        return {
+            "enabled": bool(self._thread and self._thread.is_alive() and not self._stop_event.is_set()),
+            "interval_seconds": self.interval_seconds,
+            "auto_sync_rag": self.sync_rag,
+            "webhook_configured": bool(self.webhook_url),
+            "recent_runs": runs,
+        }
 
 
 def build_pack_zip_bytes(pack: AgentPack, base_url: str) -> bytes:
@@ -3509,10 +3840,12 @@ def render_setup_html(pack: AgentPack, base_url: str, pack_dir: Optional[Path] =
     <h2 style="margin-top:0">2. Sync Clean Knowledge to RAG (<code>ragdemo1</code>)</h2>
     <p class="muted">Exports deduplicated Markdown (<code>{esc(pack.handle)}_knowledge.md</code>) and uploads it via <code>RagBridge</code>. Requires <code>RAG_INGEST_ACCESS_TOKEN</code> &amp; <code>RAG_INGEST_DEPARTMENT_CODE</code>.</p>
     <div class="row">
+      <button id="resyncBtn" class="btn" type="button">Re-crawl &amp; Re-sync Site</button>
       <button id="ragBtn" class="btn btn-sec" type="button">Sync to RAG Now</button>
       <a class="btn" href="/@{esc(pack.handle)}/knowledge.md">Download Clean Knowledge (.md)</a>
       <span id="ragStatus" class="muted"></span>
     </div>
+    <p class="muted" style="margin-top:.55rem">Last scanned: <code>{esc(pack.scanned_at)}</code> · Webhook endpoint: <code>POST /api/v1/webhooks/recrawl</code></p>
   </div>
 
   <div class="card">
@@ -3545,6 +3878,22 @@ def render_setup_html(pack: AgentPack, base_url: str, pack_dir: Optional[Path] =
         }})
       }}).then(x => x.json());
       st.textContent = r.ok ? 'Saved & rebuilt all pack files!' : ('Error: ' + (r.error || 'failed'));
+    }});
+    document.getElementById('resyncBtn').addEventListener('click', async () => {{
+      const rs = document.getElementById('ragStatus');
+      rs.textContent = 'Re-crawling site for changes...';
+      const r = await fetch('/api/v1/agents/{esc(pack.handle)}/resync', {{
+        method: 'POST',
+        headers: {{'Content-Type': 'application/json'}},
+        body: JSON.stringify({{sync_rag: false}})
+      }}).then(x => x.json());
+      if (!r.ok) {{
+        rs.textContent = 'Resync error: ' + (r.error || 'failed');
+      }} else if (r.changed) {{
+        rs.textContent = 'Updated! ' + r.changed_pages + ' page(s) changed, ' + (r.events || []).length + ' event(s).';
+      }} else {{
+        rs.textContent = 'No website changes detected (304 / hashes unchanged).';
+      }}
     }});
     document.getElementById('ragBtn').addEventListener('click', async () => {{
       const rs = document.getElementById('ragStatus');
@@ -4141,10 +4490,29 @@ def create_agent_server(
     pack_dir: Optional[Path] = None,
     packs_root: Optional[Path] = None,
     allow_private: bool = False,
+    auto_resync_interval_seconds: Optional[float] = None,
+    auto_sync_rag: Optional[bool] = None,
+    webhook_url: Optional[str] = None,
+    webhook_secret: Optional[str] = None,
+    bridge_cls: Optional[Any] = None,
 ) -> ThreadingHTTPServer:
     """Create HTTP server for a single AgentPack OR multi-tenant Universal Hub (when pack=None)."""
     base_url = (public_base_url or f"http://{host}:{port}").rstrip("/")
     root_dir = Path(packs_root) if packs_root else (DEFAULT_PACKS_DIR if pack is None else None)
+    eff_webhook_url = webhook_url if webhook_url is not None else (os.environ.get("ANISCRAPE_WEBHOOK_URL") or None)
+    eff_webhook_secret = webhook_secret if webhook_secret is not None else (os.environ.get("ANISCRAPE_WEBHOOK_SECRET") or None)
+    if auto_resync_interval_seconds is None:
+        try:
+            eff_interval = float(os.environ.get("ANISCRAPE_AUTO_RESYNC_SECONDS", "0") or "0")
+        except ValueError:
+            eff_interval = 0.0
+    else:
+        eff_interval = float(auto_resync_interval_seconds)
+    eff_auto_sync_rag = (
+        bool(auto_sync_rag)
+        if auto_sync_rag is not None
+        else os.environ.get("ANISCRAPE_AUTO_SYNC_RAG", "").strip().lower() in ("1", "true", "yes")
+    )
     registry = _PackRegistry(default_pack=pack, default_dir=pack_dir, packs_root=root_dir)
     if root_dir and root_dir.exists():
         for child in root_dir.iterdir():
@@ -4159,6 +4527,18 @@ def create_agent_server(
     store = GuestSessionStore(pack_dir=pack_dir)
     job_store = _ScanJobStore()
     onboarding_store = OnboardingStore(previews_dir=(root_dir / "_previews") if root_dir else None)
+    resync_scheduler: Optional[AutoResyncScheduler] = None
+    if eff_interval > 0:
+        resync_scheduler = AutoResyncScheduler(
+            registry,
+            interval_seconds=eff_interval,
+            base_url=base_url,
+            allow_private=allow_private,
+            sync_rag=eff_auto_sync_rag,
+            webhook_url=eff_webhook_url,
+            webhook_secret=eff_webhook_secret,
+            bridge_cls=bridge_cls,
+        )
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -4208,21 +4588,25 @@ def create_agent_server(
             except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                 logger.debug("SSE client closed connection")
 
-        def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        def _read_raw_and_json_body(self) -> Tuple[bytes, Optional[Dict[str, Any]], Optional[str]]:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
-                return None, "Invalid Content-Length"
+                return b"", None, "Invalid Content-Length"
             if length <= 0 or length > MAX_REQUEST_BODY_BYTES:
-                return None, f"Body size must be between 1 and {MAX_REQUEST_BODY_BYTES} bytes"
+                return b"", None, f"Body size must be between 1 and {MAX_REQUEST_BODY_BYTES} bytes"
             raw = self.rfile.read(length)
             try:
                 data = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError):
-                return None, "Invalid JSON payload"
+                return raw, None, "Invalid JSON payload"
             if not isinstance(data, dict):
-                return None, "JSON root must be an object"
-            return data, None
+                return raw, None, "JSON root must be an object"
+            return raw, data, None
+
+        def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+            _, data, err = self._read_raw_and_json_body()
+            return data, err
 
         def _serve_handle_subpath(
             self, req_pack: AgentPack, page_by_path: Dict[str, CrawledPage], subpath: str, qs: Dict[str, List[str]],
@@ -4346,6 +4730,21 @@ def create_agent_server(
                 self._send_json(HTTPStatus.OK, job)
                 return
 
+            if path == "/api/v1/resync/status":
+                status_payload = (
+                    resync_scheduler.status()
+                    if resync_scheduler is not None
+                    else {
+                        "enabled": False,
+                        "interval_seconds": eff_interval,
+                        "auto_sync_rag": eff_auto_sync_rag,
+                        "webhook_configured": bool(eff_webhook_url),
+                        "recent_runs": [],
+                    }
+                )
+                self._send_json(HTTPStatus.OK, status_payload)
+                return
+
             if path == "/api/v1/agents":
                 items = [
                     {
@@ -4424,7 +4823,7 @@ def create_agent_server(
 
         def do_POST(self) -> None:
             path = urllib.parse.urlparse(self.path).path.rstrip("/")
-            body, err = self._read_json_body()
+            raw_body, body, err = self._read_raw_and_json_body()
             if err or body is None:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": err or "Bad request"})
                 return
@@ -4473,8 +4872,52 @@ def create_agent_server(
                 payload = _pack_discovery_payload(new_pack, base_url, elapsed_ms=int((time.perf_counter() - t0) * 1000))
                 payload["logs"] = logs
                 self._send_json(HTTPStatus.CREATED, payload)
+            elif path == "/api/v1/webhooks/recrawl":
+                if not _verify_webhook_auth(self.headers, raw_body, eff_webhook_secret):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "Invalid webhook signature or token"})
+                    return
+                req_handle = str(body.get("handle") or "").strip()
+                raw_target_url = str(body.get("url") or body.get("website") or "").strip()
+                entry = registry.get(sanitize_handle(req_handle)) if req_handle else None
+                if entry is None and raw_target_url:
+                    parsed_tgt = urllib.parse.urlparse(raw_target_url if "://" in raw_target_url else "https://" + raw_target_url)
+                    tgt_host = parsed_tgt.netloc.lower().removeprefix("www.")
+                    tgt_norm = raw_target_url.rstrip("/").lower()
+                    for cand in registry.all_packs():
+                        cand_url = (cand.website or cand.canonical_url or "").rstrip("/").lower()
+                        cand_host = urllib.parse.urlparse(cand_url).netloc.lower().removeprefix("www.")
+                        if cand_url == tgt_norm or (tgt_host and cand_host == tgt_host):
+                            entry = registry.get(cand.handle)
+                            break
+                if entry is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Matching agent pack not found"})
+                    return
+                target_pack, _, target_dir = entry
+                effective_dir = target_dir or ((root_dir / target_pack.handle) if root_dir else None)
+                do_sync_rag = bool(body.get("sync_rag", eff_auto_sync_rag))
+                do_force = bool(body.get("force", False))
+                hook_target = str(body.get("webhook_url") or "").strip() or eff_webhook_url
+                try:
+                    req_max_pages = int(body["max_pages"]) if body.get("max_pages") is not None else None
+                except (TypeError, ValueError):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "max_pages must be an integer"})
+                    return
+                res = resync_agent_pack(
+                    target_pack,
+                    pack_dir=effective_dir,
+                    base_url=base_url,
+                    allow_private=allow_private,
+                    max_pages=req_max_pages,
+                    force=do_force,
+                    sync_rag=do_sync_rag,
+                    webhook_url=hook_target,
+                    webhook_secret=eff_webhook_secret,
+                    bridge_cls=bridge_cls,
+                    registry=registry,
+                )
+                self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
             elif path.startswith("/api/v1/agents/"):
-                cfg_match = re.fullmatch(r"/api/v1/agents/([a-z0-9-]+)/(config|sync-rag)", path)
+                cfg_match = re.fullmatch(r"/api/v1/agents/([a-z0-9-]+)/(config|sync-rag|resync)", path)
                 if not cfg_match:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
                     return
@@ -4491,12 +4934,29 @@ def create_agent_server(
                         save_agent_pack(updated, effective_dir, base_url=base_url)
                     registry.register(updated, effective_dir)
                     self._send_json(HTTPStatus.OK, _pack_discovery_payload(updated, base_url))
+                elif op == "resync":
+                    do_sync_rag = bool(body.get("sync_rag", eff_auto_sync_rag))
+                    do_force = bool(body.get("force", False))
+                    hook_target = str(body.get("webhook_url") or "").strip() or eff_webhook_url
+                    res = resync_agent_pack(
+                        target_pack,
+                        pack_dir=effective_dir,
+                        base_url=base_url,
+                        allow_private=allow_private,
+                        force=do_force,
+                        sync_rag=do_sync_rag,
+                        webhook_url=hook_target,
+                        webhook_secret=eff_webhook_secret,
+                        bridge_cls=bridge_cls,
+                        registry=registry,
+                    )
+                    self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_GATEWAY, res)
                 else:
                     if not effective_dir:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"success": False, "error": "No pack directory configured"})
                         return
                     try:
-                        res = sync_pack_to_rag(target_pack, effective_dir, base_url=base_url)
+                        res = sync_pack_to_rag(target_pack, effective_dir, base_url=base_url, bridge_cls=bridge_cls)
                         self._send_json(HTTPStatus.OK, res)
                     except ValueError as exc:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"success": False, "error": str(exc)})
@@ -4583,7 +5043,20 @@ def create_agent_server(
             status, data = onboarding_store.save_progress(prog_match.group(1), body, base_url=base_url)
             self._send_json(status, data)
 
-    return ThreadingHTTPServer((host, port), Handler)
+    class _AgentHTTPServer(ThreadingHTTPServer):
+        def __init__(self, server_address: Tuple[str, int], RequestHandlerClass: Any) -> None:
+            super().__init__(server_address, RequestHandlerClass)
+            self.resync_scheduler = resync_scheduler
+
+        def server_close(self) -> None:
+            if self.resync_scheduler is not None:
+                self.resync_scheduler.stop()
+            super().server_close()
+
+    srv = _AgentHTTPServer((host, port), Handler)
+    if resync_scheduler is not None:
+        resync_scheduler.start()
+    return srv
 
 
 def create_hub_server(
@@ -4592,6 +5065,11 @@ def create_hub_server(
     public_base_url: Optional[str] = None,
     packs_root: Optional[Path] = None,
     allow_private: bool = False,
+    auto_resync_interval_seconds: Optional[float] = None,
+    auto_sync_rag: Optional[bool] = None,
+    webhook_url: Optional[str] = None,
+    webhook_secret: Optional[str] = None,
+    bridge_cls: Optional[Any] = None,
 ) -> ThreadingHTTPServer:
     """Create Universal Multi-Tenant Hub serving all packs and live URL onboarding at /."""
     return create_agent_server(
@@ -4602,4 +5080,9 @@ def create_hub_server(
         pack_dir=None,
         packs_root=packs_root or DEFAULT_PACKS_DIR,
         allow_private=allow_private,
+        auto_resync_interval_seconds=auto_resync_interval_seconds,
+        auto_sync_rag=auto_sync_rag,
+        webhook_url=webhook_url,
+        webhook_secret=webhook_secret,
+        bridge_cls=bridge_cls,
     )

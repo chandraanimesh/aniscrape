@@ -76,7 +76,46 @@ class CrawlJobManager:
             return self.save_jobs(jobs)
         return False
 
+    def execute_site_resync_job(self, job: Dict) -> List[Dict]:
+        from pathlib import Path
+        from agentic_site import DEFAULT_PACKS_DIR, load_agent_pack, resync_agent_pack
+
+        packs_root = Path(job.get("packs_root") or DEFAULT_PACKS_DIR)
+        target_handle = job.get("handle")
+        sync_rag = bool(job.get("sync_rag", True))
+        allow_private = bool(job.get("allow_private", False))
+        webhook_url = job.get("webhook_url")
+        webhook_secret = job.get("webhook_secret")
+        base_url = job.get("base_url") or "http://127.0.0.1:8088"
+
+        dirs = [packs_root / target_handle.lstrip("@")] if target_handle else (
+            [p for p in packs_root.iterdir() if p.is_dir() and (p / "manifest.json").exists()]
+            if packs_root.exists()
+            else []
+        )
+        results: List[Dict] = []
+        for pdir in dirs:
+            if not (pdir / "manifest.json").exists():
+                continue
+            pack = load_agent_pack(pdir)
+            res = resync_agent_pack(
+                pack,
+                pack_dir=pdir,
+                base_url=base_url,
+                allow_private=allow_private,
+                sync_rag=sync_rag,
+                webhook_url=webhook_url,
+                webhook_secret=webhook_secret,
+            )
+            results.append(res)
+            print(f"  🔄 Resynced @{pack.handle}: changed={res.get('changed')} events={len(res.get('events', []))}")
+        return results
+
     def execute_job(self, job: Dict) -> Optional[str]:
+        if job.get("type") == "site_resync":
+            self.execute_site_resync_job(job)
+            return None
+
         job_id = job.get("job_id", "unnamed-job")
         query = job.get("query", "")
         category = job.get("category", "General Intelligence")

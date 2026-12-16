@@ -167,6 +167,9 @@ aniscrape serve-agent --handle exampleco --host 127.0.0.1 --port 8088
 
 # Export bundle to connected RAG bridge (optional)
 aniscrape sync-rag --handle exampleco
+
+# Re-crawl site for changes, refresh chatbot pack & optionally sync RAG / notify webhook
+aniscrape resync --handle exampleco --sync-rag --webhook-url https://hooks.example.com/aniscrape --webhook-secret "$WEBHOOK_SECRET"
 ```
 
 **Onboarding & Guest Session HTTP API (`aniscrape hub`):**
@@ -179,7 +182,24 @@ aniscrape sync-rag --handle exampleco
    - `POST /api/v1/guest/session` -> creates a session token for `@exampleco`.
    - `POST /api/v1/guest/message` -> sends visitor/agent questions (`{"token": "...", "content": "What is the pricing?"}`).
 
-### 5. Scheduled Crawls & Job Manager
+### 5. Automated Site Re-Sync, Chatbot Updates & Signed Webhooks
+
+Keep `@handle` agent packs, the guest chatbot (`/@handle/ask` & `/api/v1/guest/message`), and connected RAG knowledge bases synchronized when target websites change:
+
+**Background Scheduler (`aniscrape hub` / `serve-agent`):**
+```bash
+# Re-crawl registered sites every 300s using ETag/Last-Modified, refresh AgentPack + RAG, and emit signed webhooks
+aniscrape hub --host 127.0.0.1 --port 8088 --auto-resync-seconds 300 --auto-sync-rag --webhook-url https://hooks.example.com/aniscrape --webhook-secret "$ANISCRAPE_WEBHOOK_SECRET"
+```
+
+**HTTP Endpoints:**
+- `POST /api/v1/webhooks/recrawl`: Inbound webhook (`{"handle": "exampleco"}` or `{"url": "https://example.com"}`, optional `sync_rag`, `force`, `webhook_url`). When `ANISCRAPE_WEBHOOK_SECRET` / `--webhook-secret` is set, verifies `X-Aniscrape-Signature` / `X-Hub-Signature-256` (`sha256=<hmac>`) or `Authorization: Bearer <secret>`.
+- `POST /api/v1/agents/{handle}/resync`: On-demand conditional re-crawl + incremental `AgentPack` refresh (also available in Setup Studio `/@handle/setup`).
+- `GET /api/v1/resync/status`: Inspect scheduler state and recent re-sync runs.
+
+**Outbound Webhook Security:** `webhook_url` enforces `is_safe_url` SSRF & no-redirect guards and signs payloads (`X-Aniscrape-Event: site.changed`, `X-Aniscrape-Signature: sha256=...`) when a secret is configured.
+
+### 6. Scheduled Crawls & Job Manager
 
 ```bash
 aniscrape add-job ai-morning --query "enterprise AI agents" --time "09:00" --category "AI" --results 5
@@ -190,7 +210,9 @@ aniscrape status
 aniscrape schedule
 ```
 
-### 6. Read-Only MCP Server (Stdio JSON-RPC 2.0)
+> `crawl_jobs.json` also supports `"type": "site_resync"` jobs (`handle`, `sync_rag`, `webhook_url`) to run scheduled website re-syncs alongside search briefings.
+
+### 7. Read-Only MCP Server (Stdio JSON-RPC 2.0)
 
 ```bash
 aniscrape mcp
@@ -207,5 +229,5 @@ Tools exposed by `aniscrape.mcp_server`:
 Run the offline unit & security test suite in `C:\sidehuss\universal_scrapper`:
 
 ```bash
-python -m unittest test_onboarding test_physical_request_budget test_core_modules test_agentic_site test_lead_intelligence test_v260_features test_v261_fixes test_v270_optimizations test_v271_discovery -v
+python -m unittest test_auto_resync_webhooks test_onboarding test_physical_request_budget test_core_modules test_agentic_site test_lead_intelligence test_v260_features test_v261_fixes test_v270_optimizations test_v271_discovery -v
 ```

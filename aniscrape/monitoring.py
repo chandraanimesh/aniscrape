@@ -213,13 +213,65 @@ def compare_snapshots(
     return events
 
 
-def update_agent_pack_incrementally(prev_pack: Any, refreshed_pages: List[Any]) -> Any:
-    """Selectively merge changed pages into an existing AgentPack without reprocessing unchanged pages."""
-    by_url = {p.source_url.rstrip("/"): p for p in getattr(prev_pack, "pages", [])}
+def update_agent_pack_incrementally(
+    prev_pack: Any,
+    refreshed_pages: List[Any],
+    *,
+    removed_urls: Optional[List[str]] = None,
+) -> Any:
+    """Selectively merge changed/removed pages into an existing AgentPack and refresh derived facts."""
+    by_url = {p.source_url.rstrip("/"): p for p in getattr(prev_pack, "pages", []) if getattr(p, "source_url", "")}
+    for rem in removed_urls or []:
+        by_url.pop(str(rem).rstrip("/"), None)
     for rp in refreshed_pages:
-        by_url[rp.source_url.rstrip("/")] = rp
-    prev_pack.pages = list(by_url.values())
+        if getattr(rp, "source_url", ""):
+            by_url[rp.source_url.rstrip("/")] = rp
+    merged_pages = list(by_url.values())
+    prev_pack.pages = merged_pages
     prev_pack.scanned_at = utc_now_iso()
+
+    if merged_pages and hasattr(prev_pack, "pricing_facts"):
+        try:
+            import agentic_site as core
+            from aniscrape.extraction import classify_page
+
+            pricing_facts = list(dict.fromkeys(core._extract_pricing_facts(merged_pages)))[:12]
+            prev_pack.pricing_facts = pricing_facts
+            if hasattr(prev_pack, "pricing_plans"):
+                prev_pack.pricing_plans = core._extract_pricing_plans(pricing_facts)
+            services = core._extract_services(
+                merged_pages,
+                [],
+                display_name=getattr(prev_pack, "display_name", ""),
+            )
+            if hasattr(prev_pack, "services"):
+                prev_pack.services = services
+            if hasattr(prev_pack, "offerings"):
+                prev_pack.offerings = core._build_offerings(
+                    getattr(prev_pack, "handle", "site"),
+                    getattr(prev_pack, "display_name", ""),
+                    services,
+                    merged_pages,
+                    getattr(prev_pack, "description", ""),
+                )
+            if hasattr(prev_pack, "contacts"):
+                prev_pack.contacts = core._extract_contacts(merged_pages)
+            if hasattr(prev_pack, "key_pages"):
+                prev_pack.key_pages = core._rank_key_pages(merged_pages)
+            if hasattr(prev_pack, "page_categories"):
+                prev_pack.page_categories = {
+                    p.source_url: classify_page(p.source_url, p.title, p.headings, p.clean_text).category
+                    for p in merged_pages
+                }
+            if hasattr(prev_pack, "forms"):
+                forms: List[Dict[str, Any]] = []
+                for p in merged_pages:
+                    for fm in getattr(p, "forms", []) or []:
+                        if fm not in forms:
+                            forms.append(fm)
+                prev_pack.forms = forms[:12]
+        except Exception:
+            pass
     return prev_pack
 
 

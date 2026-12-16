@@ -2,12 +2,14 @@
 
 from agentic_site import (
     AgentPack,
+    AutoResyncScheduler,
     CrawlOutcome,
     CrawledPage,
     compile_all_outputs,
     crawl_site,
     is_safe_url,
     load_pack_from_zip_bytes,
+    resync_agent_pack,
     scan_site,
     validate_agent_pack,
 )
@@ -200,6 +202,7 @@ __version__ = "2.7.6"
 __all__ = [
     "AdaptiveDomainLimiter",
     "AgentPack",
+    "AutoResyncScheduler",
     "AsyncPinnedConnectionPool",
     "AutonomousCrawler",
     "BatchResearchRunner",
@@ -296,6 +299,7 @@ __all__ = [
     "query_public_registries",
     "register_extraction_backend",
     "resolve_official_domain",
+    "resync_agent_pack",
     "scan_site",
     "score_result_relevance",
     "search_bing_news_rss",

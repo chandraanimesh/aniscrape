@@ -30,6 +30,7 @@ from agentic_site import (
     create_agent_server,
     create_hub_server,
     load_agent_pack,
+    resync_agent_pack,
     save_agent_pack,
     scan_site,
     sync_pack_to_rag,
@@ -78,6 +79,8 @@ def print_help():
                                             Serve single @handle (or Hub when omitted)
   aniscrape sync-rag [--handle H | --dir DIR]
                                             Export clean Markdown bundle & upload via RagBridge
+  aniscrape resync [--handle H | --dir DIR] [--sync-rag] [--force] [--webhook-url URL]
+                                            Re-crawl site for changes, update chatbot pack & sync RAG
 
 Examples:
   aniscrape crawl "quantum computing breakthroughs 2026"
@@ -324,6 +327,10 @@ def cmd_serve_agent(args: list, force_hub: bool = False):
     parser.add_argument("--port", type=int, default=8088, help="Bind port (default: 8088)")
     parser.add_argument("--public-url", default=None, help="Public origin URL for Link headers & discovery")
     parser.add_argument("--allow-private", action="store_true", help="Allow scanning localhost/private URLs in Hub")
+    parser.add_argument("--auto-resync-seconds", type=float, default=None, help="Enable background site re-crawl interval (seconds)")
+    parser.add_argument("--auto-sync-rag", action="store_true", help="Auto-upload changed packs via RagBridge on resync")
+    parser.add_argument("--webhook-url", default=None, help="Outbound webhook URL notified when a site changes")
+    parser.add_argument("--webhook-secret", default=None, help="HMAC secret for inbound/outbound webhooks")
     ns = parser.parse_args(args)
 
     base = (ns.public_url or f"http://{ns.host}:{ns.port}").rstrip("/")
@@ -331,7 +338,18 @@ def cmd_serve_agent(args: list, force_hub: bool = False):
     if not force_hub and (ns.dir or ns.handle):
         pack_dir = Path(ns.dir) if ns.dir else (DEFAULT_PACKS_DIR / ns.handle.lstrip("@"))
         pack = load_agent_pack(pack_dir)
-        server = create_agent_server(pack, host=ns.host, port=ns.port, public_base_url=base, pack_dir=pack_dir)
+        server = create_agent_server(
+            pack,
+            host=ns.host,
+            port=ns.port,
+            public_base_url=base,
+            pack_dir=pack_dir,
+            allow_private=ns.allow_private,
+            auto_resync_interval_seconds=ns.auto_resync_seconds,
+            auto_sync_rag=ns.auto_sync_rag if ns.auto_sync_rag else None,
+            webhook_url=ns.webhook_url,
+            webhook_secret=ns.webhook_secret,
+        )
         print(f"\n🚀 Serving @{pack.handle} ({pack.display_name}) at {base}")
         print(f"   • Human page:       {base}/@{pack.handle}")
         print(f"   • llms.txt:         {base}/@{pack.handle}/llms.txt")
@@ -340,6 +358,7 @@ def cmd_serve_agent(args: list, force_hub: bool = False):
         print(f"   • guest-agent.json: {base}/api/v1/agents/{pack.handle}/guest-agent.json")
         print(f"   • /for-ai:          {base}/@{pack.handle}/for-ai")
         print(f"   • Ask endpoint:     {base}/@{pack.handle}/ask?q=What+do+you+do")
+        print(f"   • Webhook endpoint: POST {base}/api/v1/webhooks/recrawl")
     else:
         server = create_hub_server(
             host=ns.host,
@@ -347,10 +366,15 @@ def cmd_serve_agent(args: list, force_hub: bool = False):
             public_base_url=base,
             packs_root=DEFAULT_PACKS_DIR,
             allow_private=ns.allow_private,
+            auto_resync_interval_seconds=ns.auto_resync_seconds,
+            auto_sync_rag=ns.auto_sync_rag if ns.auto_sync_rag else None,
+            webhook_url=ns.webhook_url,
+            webhook_secret=ns.webhook_secret,
         )
         print(f"\n🌐 Universal Agentic Site Hub running at {base}/")
         print(f"   • Open {base}/ in your browser and paste ANY company website URL")
         print(f"   • API endpoint:     POST {base}/api/v1/agentify  {{\"url\": \"https://...\"}}")
+        print(f"   • Webhook endpoint: POST {base}/api/v1/webhooks/recrawl")
         print(f"   • Saved packs dir:  {DEFAULT_PACKS_DIR}")
 
     print("Press Ctrl+C to stop.\n")
@@ -359,6 +383,8 @@ def cmd_serve_agent(args: list, force_hub: bool = False):
     except KeyboardInterrupt:
         print("\n🛑 Stopping Agentic Site server.")
         server.shutdown()
+    finally:
+        server.server_close()
 
 
 def cmd_sync_rag(args: list):
@@ -384,6 +410,43 @@ def cmd_sync_rag(args: list):
         print(f"⚠️ RAG sync blocked cleanly: {exc}")
         sys.exit(1)
     print(f"✅ Synced @{pack.handle} ({res.get('pages_synced')} pages) -> doc_id={res.get('document_id')} chunks={res.get('chunks_created')}")
+
+
+def cmd_resync(args: list):
+    import argparse
+    parser = argparse.ArgumentParser(prog="aniscrape resync")
+    parser.add_argument("--handle", default=None, help="Handle under agent_packs/")
+    parser.add_argument("--dir", default=None, help="Path to saved agent pack directory")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8088", help="Base URL for rendered links")
+    parser.add_argument("--sync-rag", action="store_true", help="Upload updated pack to RAG if changed")
+    parser.add_argument("--force", action="store_true", help="Force pack rebuild & sync even if unchanged")
+    parser.add_argument("--webhook-url", default=None, help="Outbound webhook URL to notify on change")
+    parser.add_argument("--webhook-secret", default=None, help="HMAC secret for webhook signature")
+    parser.add_argument("--allow-private", action="store_true", help="Allow localhost/private URLs")
+    ns = parser.parse_args(args)
+
+    if ns.dir:
+        pack_dir = Path(ns.dir)
+    elif ns.handle:
+        pack_dir = DEFAULT_PACKS_DIR / ns.handle.lstrip("@")
+    else:
+        print("Specify --handle <name> or --dir <path>.")
+        sys.exit(1)
+
+    pack = load_agent_pack(pack_dir)
+    res = resync_agent_pack(
+        pack,
+        pack_dir=pack_dir,
+        base_url=ns.base_url,
+        allow_private=ns.allow_private,
+        force=ns.force,
+        sync_rag=ns.sync_rag,
+        webhook_url=ns.webhook_url,
+        webhook_secret=ns.webhook_secret,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    if not res.get("ok"):
+        sys.exit(1)
 
 
 def cmd_research(args: list):
@@ -473,6 +536,8 @@ def main():
         cmd_serve_agent(sys.argv[2:], force_hub=True)
     elif cmd == "sync-rag":
         cmd_sync_rag(sys.argv[2:])
+    elif cmd == "resync":
+        cmd_resync(sys.argv[2:])
     elif cmd == "research":
         cmd_research(sys.argv[2:])
     elif cmd == "mcp":
